@@ -430,7 +430,8 @@ sudo ln -sf "$OC_WORK/oc-recherche" /usr/local/bin/oc-recherche 2>/dev/null || \
 # trop long). L'interface d'OpenCode calcule ainsi le % de contexte utilise sur
 # 1 million pour qwen4-35b-moe. Le script attend que le fichier existe (jusqu'a
 # 10 min), garde une copie (opencode.jsonc.avant-contexte) et peut etre relance.
-# qwen4-35b-moe devient aussi le modele par defaut (sinon SSP Cloud met qwen3).
+# qwen4-35b-moe devient aussi le modele par defaut (sinon SSP Cloud met qwen3),
+# en mode de reflexion « high » (suffixe #high, affiche en bas de l'ecran d'OpenCode).
 # Relance manuelle : bash /home/onyxia/work/opencode/opencode-contexte.sh
 cat > "$OC_WORK/opencode-contexte.sh" <<'CTXEOF'
 #!/bin/bash
@@ -456,7 +457,7 @@ for nom_fournisseur, fournisseur in (d.get("provider") or {}).items():
             limite.setdefault("output", 32768)
             faits.append(f"{nom}={LIMITES[nom]}")
             if nom == "qwen4-35b-moe":  # le modele au contexte d'1 million devient celui par defaut
-                d["model"] = f"{nom_fournisseur}/{nom}"
+                d["model"] = f"{nom_fournisseur}/{nom}#high"  # niveau de reflexion « high »
                 faits.append(f"modele par defaut={d['model']}")
 if faits:
     json.dump(d, open(p, "w"), indent=2, ensure_ascii=False)

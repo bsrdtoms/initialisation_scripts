@@ -168,6 +168,7 @@ chown -R onyxia:users /home/onyxia/work/claude-desktop 2>/dev/null || \
 # Log : /home/onyxia/work/opencode/sauvegarde.log
 # Sauvegarde a la main      : bash /home/onyxia/work/opencode/opencode-backup.sh
 # Restaurer l'avant-derniere: bash /home/onyxia/work/opencode/opencode-backup.sh --restaurer-precedente
+# Chercher dans toutes les conversations : oc-recherche mot1 mot2
 # =============================================================================
 OC_WORK=/home/onyxia/work/opencode
 mkdir -p "$OC_WORK/data"
@@ -283,6 +284,143 @@ case "${1:-}" in
 esac
 OCEOF
 chmod +x "$OC_WORK/opencode-backup.sh"
+
+# --- oc-recherche : chercher dans TOUTES les conversations OpenCode ----------
+# (OpenCode ne montre que celles du dossier courant). Usage : oc-recherche mot1 mot2
+cat > "$OC_WORK/oc-recherche" <<'PYEOF'
+#!/usr/bin/env python3
+"""oc-recherche : cherche dans toutes les conversations OpenCode, quel que soit
+le dossier où elles ont été commencées.
+
+  oc-recherche mot1 [mot2 ...]   conversations qui contiennent tous ces mots
+  oc-recherche                   liste toutes les conversations, les plus récentes d'abord
+Options :
+  -n N        nombre maximum de conversations affichées (défaut 20)
+  --outils    cherche aussi dans les commandes et résultats des outils
+  --base F    autre fichier de base (défaut ~/.local/share/opencode/opencode.db)
+
+La recherche ignore majuscules et accents. À la fin, tape le numéro d'une
+conversation pour la rouvrir dans OpenCode, dans son dossier d'origine.
+"""
+import argparse, json, os, shlex, signal, sqlite3, sys, unicodedata
+from datetime import datetime
+
+GRAS, JAUNE, GRIS, FIN = ("\033[1m", "\033[33m", "\033[90m", "\033[0m") if sys.stdout.isatty() else ("",) * 4
+
+
+def simplifier(texte):
+    """minuscules, sans accents : 'Éléphant' -> 'elephant' (même longueur)"""
+    t = unicodedata.normalize("NFD", texte.lower())
+    return "".join(c for c in t if unicodedata.category(c) != "Mn")
+
+
+def extrait(texte, mot, largeur=70):
+    """un bout du texte autour du premier mot trouvé, mot surligné"""
+    simple = simplifier(texte)
+    # simplifier() peut changer la longueur avec certains caractères : on se cale sur le texte simplifié
+    i = simple.find(mot)
+    base = simple if len(simple) != len(texte) else texte
+    debut, fin = max(0, i - largeur), min(len(base), i + len(mot) + largeur)
+    morceau = base[debut:i] + JAUNE + base[i:i + len(mot)] + FIN + base[i + len(mot):fin]
+    morceau = " ".join(morceau.split())
+    return ("…" if debut else "") + morceau + ("…" if fin < len(base) else "")
+
+
+def textes_de_la_partie(type_, data, avec_outils):
+    if type_ in ("text", "reasoning"):
+        return [data.get("text") or ""]
+    if avec_outils and type_ == "tool":
+        return [json.dumps(data.get("state", data), ensure_ascii=False)]
+    return []
+
+
+def main():
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)   # pas d'erreur avec | head
+    p = argparse.ArgumentParser(add_help=False)
+    p.add_argument("mots", nargs="*")
+    p.add_argument("-n", type=int, default=20)
+    p.add_argument("--outils", action="store_true")
+    p.add_argument("--base", default=os.path.expanduser("~/.local/share/opencode/opencode.db"))
+    p.add_argument("-h", "--help", action="store_true")
+    a = p.parse_args()
+    if a.help:
+        print(__doc__); return
+    if not os.path.exists(a.base):
+        sys.exit(f"Base introuvable : {a.base}")
+
+    # lecture seule : on ne touche jamais aux conversations
+    db = sqlite3.connect(f"file:{a.base}?mode=ro", uri=True)
+    mots = [simplifier(m) for m in a.mots]
+
+    sessions = {}
+    for sid, titre, dossier, parent, maj, archive in db.execute(
+            "select id, title, directory, parent_id, time_updated, time_archived from session_v2"):
+        sessions[sid] = dict(id=sid, titre=titre or "(sans titre)", dossier=dossier or "?",
+                             parent=parent, maj=maj or 0, archive=archive, textes=[(simplifier(titre or ""), titre or "")])
+
+    # messages de l'utilisateur (leur texte est dans le message lui-même)
+    for sid, data in db.execute("select session_id, data from session_message where type='user'"):
+        if sid in sessions:
+            t = json.loads(data).get("text") or ""
+            if t:
+                sessions[sid]["textes"].append((simplifier(t), t))
+    # réponses (leur texte est découpé en morceaux)
+    for sid, type_, data in db.execute("select session_id, type, data from session_part"):
+        if sid in sessions:
+            for t in textes_de_la_partie(type_, json.loads(data), a.outils):
+                if t:
+                    sessions[sid]["textes"].append((simplifier(t), t))
+
+    trouves = []
+    for s in sessions.values():
+        tout = "\n".join(simple for simple, _ in s["textes"])
+        if all(m in tout for m in mots):
+            s["occurrences"] = sum(tout.count(m) for m in mots) if mots else 0
+            trouves.append(s)
+    trouves.sort(key=lambda s: s["maj"], reverse=True)
+
+    if not trouves:
+        print("Aucune conversation trouvée."); return
+    print(f"{len(trouves)} conversation(s) trouvée(s)" + (f", {a.n} affichées" if len(trouves) > a.n else "") + "\n")
+    trouves = trouves[:a.n]
+    for i, s in enumerate(trouves, 1):
+        date = datetime.fromtimestamp(s["maj"] / 1000).strftime("%d/%m/%Y %H:%M") if s["maj"] else "?"
+        notes = []
+        if s["parent"]: notes.append("sous-conversation")
+        if s["archive"]: notes.append("archivée")
+        if not os.path.isdir(s["dossier"]): notes.append("dossier absent")
+        print(f"{GRAS}[{i}] {s['titre']}{FIN}  {GRIS}{date}" + (f"  ({', '.join(notes)})" if notes else "") + FIN)
+        print(f"    dossier : {s['dossier']}")
+        if mots:
+            montres = 0
+            for simple, original in s["textes"][1:]:
+                m = next((m for m in mots if m in simple), None)
+                if m:
+                    print(f"    · {extrait(original, m)}")
+                    montres += 1
+                    if montres == 2: break
+        print(f"    {GRIS}rouvrir : cd {shlex.quote(s['dossier'])} && opencode --session {s['id']}{FIN}\n")
+
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        try:
+            choix = input("Numéro de la conversation à rouvrir (Entrée pour quitter) : ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print(); return
+        if choix.isdigit() and 1 <= int(choix) <= len(trouves):
+            s = trouves[int(choix) - 1]
+            dossier = s["dossier"] if os.path.isdir(s["dossier"]) else os.path.expanduser("~")
+            if dossier != s["dossier"]:
+                print(f"Le dossier {s['dossier']} n'existe plus : ouverture depuis {dossier}.")
+            os.chdir(dossier)
+            os.execvp("opencode", ["opencode", "--session", s["id"]])
+
+
+if __name__ == "__main__":
+    main()
+PYEOF
+chmod +x "$OC_WORK/oc-recherche"
+sudo ln -sf "$OC_WORK/oc-recherche" /usr/local/bin/oc-recherche 2>/dev/null || \
+  ln -sf "$OC_WORK/oc-recherche" /usr/local/bin/oc-recherche 2>/dev/null || true
 chown -R onyxia:users "$OC_WORK" 2>/dev/null || chown -R onyxia:onyxia "$OC_WORK" 2>/dev/null || true
 
 # runuser -u (et pas -l) garde les variables d'environnement, dont les cles S3

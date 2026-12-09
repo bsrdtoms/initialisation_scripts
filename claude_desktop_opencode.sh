@@ -162,7 +162,7 @@ chown -R onyxia:users /home/onyxia/work/claude-desktop 2>/dev/null || \
 #   - pause      : ~/.local/share/opencode pointe vers le volume persistant
 #                  /home/onyxia/work/opencode/data (comme pour Claude Code)
 #   - suppression: au demarrage, si le volume est vide, on restaure la derniere
-#                  sauvegarde S3 (s3/thomasfr/opencode/opencode-latest.tar.gz)
+#                  sauvegarde S3 (s3://thomasfr/opencode/opencode-latest.tar.gz)
 #   - sauvegarde : envoi sur S3 toutes les 10 min, seulement si ca a change ;
 #                  on garde la derniere et l'avant-derniere version
 # Log : /home/onyxia/work/opencode/sauvegarde.log
@@ -181,7 +181,7 @@ cat > "$OC_WORK/opencode-backup.sh" <<'OCEOF'
 #   --restaurer-precedente   remet l'avant-derniere sauvegarde (OpenCode doit etre ferme)
 set -uo pipefail
 
-S3_DEST="${OPENCODE_S3_DEST:-s3/thomasfr/opencode}"
+S3_DEST="${OPENCODE_S3_DEST:-s3://thomasfr/opencode}"
 OC_WORK=/home/onyxia/work/opencode
 DATA="$OC_WORK/data"
 LINK=/home/onyxia/.local/share/opencode
@@ -190,22 +190,13 @@ EMPREINTE="$OC_WORK/.derniere-empreinte"
 
 log() { echo "$(date '+%Y-%m-%d %H:%M') $*"; }
 
-# --- mc, le client S3 ------------------------------------------------------
-configurer_mc() {
-  if ! command -v mc >/dev/null 2>&1; then
-    sudo bash /opt/install-mc.sh >/dev/null 2>&1 || \
-    { sudo curl -fsSLo /usr/local/bin/mc https://dl.min.io/client/mc/release/linux-amd64/mc && sudo chmod +x /usr/local/bin/mc; }
-  fi
-  local endpoint="${AWS_ENDPOINT_URL:-}"
-  [ -z "$endpoint" ] && [ -n "${AWS_S3_ENDPOINT:-}" ] && endpoint="https://$AWS_S3_ENDPOINT"
-  if [ -z "${AWS_ACCESS_KEY_ID:-}" ] || [ -z "$endpoint" ]; then
-    log "ERREUR : identifiants S3 absents de l'environnement"; return 1
-  fi
-  # Refait a chaque fois : la cle temporaire de SSP Cloud change.
-  mc alias set s3 "$endpoint" "$AWS_ACCESS_KEY_ID" "${AWS_SECRET_ACCESS_KEY:-}" \
-    --session-token "${AWS_SESSION_TOKEN:-}" --api S3v4 >/dev/null 2>&1 || \
-  mc alias set s3 "$endpoint" "$AWS_ACCESS_KEY_ID" "${AWS_SECRET_ACCESS_KEY:-}" --api S3v4 >/dev/null 2>&1
+# --- acces S3 : la commande aws est deja dans l'image, et les cles S3 sont
+#     dans les variables d'environnement du service (AWS_ENDPOINT_URL, etc.)
+verifier_s3() {
+  if ! command -v aws >/dev/null 2>&1; then log "ERREUR : commande aws absente"; return 1; fi
+  if [ -z "${AWS_ACCESS_KEY_ID:-}" ]; then log "ERREUR : identifiants S3 absents de l'environnement"; return 1; fi
 }
+s3() { aws s3 "$@" --only-show-errors; }
 
 # --- copie propre d'une base SQLite, meme si OpenCode ecrit dedans ---------
 copier_base() {
@@ -234,8 +225,8 @@ sauvegarder() (
     log "pas de changement, rien envoye"; exit 0
   fi
   tar -C "$tmp" -czf "$tmp/opencode-latest.tar.gz" opencode || exit 1
-  mc cp --quiet "$S3_DEST/opencode-latest.tar.gz" "$S3_DEST/opencode-previous.tar.gz" >/dev/null 2>&1 || true
-  mc cp --quiet "$tmp/opencode-latest.tar.gz" "$S3_DEST/opencode-latest.tar.gz" >/dev/null || { log "ERREUR envoi S3"; exit 1; }
+  s3 cp "$S3_DEST/opencode-latest.tar.gz" "$S3_DEST/opencode-previous.tar.gz" >/dev/null 2>&1 || true
+  s3 cp "$tmp/opencode-latest.tar.gz" "$S3_DEST/opencode-latest.tar.gz" || { log "ERREUR envoi S3"; exit 1; }
   echo "$emp" > "$EMPREINTE"
   log "sauvegarde envoyee ($(du -h "$tmp/opencode-latest.tar.gz" | cut -f1))"
 )
@@ -243,9 +234,9 @@ sauvegarder() (
 # --- restaurer une archive S3 dans le volume --------------------------------
 restaurer() (
   archive="$1"
-  mc ls "$S3_DEST/$archive" >/dev/null 2>&1 || { log "aucune sauvegarde $archive sur S3"; exit 0; }
+  aws s3 ls "$S3_DEST/$archive" >/dev/null 2>&1 || { log "aucune sauvegarde $archive sur S3"; exit 0; }
   tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-  mc cp --quiet "$S3_DEST/$archive" "$tmp/a.tar.gz" >/dev/null && tar -xzf "$tmp/a.tar.gz" -C "$tmp" || { log "ERREUR telechargement"; exit 1; }
+  s3 cp "$S3_DEST/$archive" "$tmp/a.tar.gz" && tar -xzf "$tmp/a.tar.gz" -C "$tmp" || { log "ERREUR telechargement"; exit 1; }
   if [ -n "$(ls -A "$DATA" 2>/dev/null)" ]; then
     mv "$DATA" "$DATA.avant-restauration-$(date +%Y%m%d-%H%M%S)"
     mkdir -p "$DATA"
@@ -267,8 +258,8 @@ lier_au_volume() {
 
 case "${1:-}" in
   --init)
-    configurer_mc || exit 1
-    lier_au_volume
+    lier_au_volume                 # d'abord : protege deja contre la pause, meme sans S3
+    verifier_s3 || exit 1
     if [ -z "$(find "$DATA" -maxdepth 1 \( -name '*.db' -o -name storage \) -print -quit 2>/dev/null)" ]; then
       log "volume vide : on cherche une sauvegarde S3"
       restaurer opencode-latest.tar.gz
@@ -281,14 +272,14 @@ case "${1:-}" in
     flock -n 9 || { log "une sauvegarde automatique tourne deja"; exit 0; }
     log "sauvegarde automatique toutes les $INTERVAL_MIN min vers $S3_DEST"
     while true; do
-      configurer_mc && sauvegarder || log "echec, nouvel essai au prochain tour"
+      verifier_s3 && sauvegarder || log "echec, nouvel essai au prochain tour"
       sleep $((INTERVAL_MIN * 60))
     done ;;
   --restaurer-precedente)
     pgrep -x opencode >/dev/null && { echo "Ferme OpenCode d'abord."; exit 1; }
-    configurer_mc && restaurer opencode-previous.tar.gz ;;
+    verifier_s3 && restaurer opencode-previous.tar.gz ;;
   *)
-    configurer_mc && sauvegarder ;;
+    verifier_s3 && sauvegarder ;;
 esac
 OCEOF
 chmod +x "$OC_WORK/opencode-backup.sh"

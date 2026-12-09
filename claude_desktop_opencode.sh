@@ -421,7 +421,51 @@ PYEOF
 chmod +x "$OC_WORK/oc-recherche"
 sudo ln -sf "$OC_WORK/oc-recherche" /usr/local/bin/oc-recherche 2>/dev/null || \
   ln -sf "$OC_WORK/oc-recherche" /usr/local/bin/oc-recherche 2>/dev/null || true
+
+# --- opencode-contexte : vraie taille de contexte des modeles SSP Cloud -------
+# SSP Cloud ecrit ~/.config/opencode/opencode.jsonc au demarrage, avec des
+# modeles sans limite declaree : OpenCode suppose alors 200 000 tokens.
+# On y inscrit les vraies limites du serveur llm.lab.sspcloud.fr (mesurees le
+# 2026-12-09 : le serveur renvoie sa limite exacte quand on lui envoie un texte
+# trop long). L'interface d'OpenCode calcule ainsi le % de contexte utilise sur
+# 1 million pour qwen4-35b-moe. Le script attend que le fichier existe (jusqu'a
+# 10 min), garde une copie (opencode.jsonc.avant-contexte) et peut etre relance.
+# Relance manuelle : bash /home/onyxia/work/opencode/opencode-contexte.sh
+cat > "$OC_WORK/opencode-contexte.sh" <<'CTXEOF'
+#!/bin/bash
+CFG="${OPENCODE_CFG:-/home/onyxia/.config/opencode/opencode.jsonc}"
+for _ in $(seq 1 120); do [ -s "$CFG" ] && break; sleep 5; done
+[ -s "$CFG" ] || { echo "opencode-contexte : $CFG introuvable, rien a faire"; exit 0; }
+[ -e "$CFG.avant-contexte" ] || cp "$CFG" "$CFG.avant-contexte"
+python3 - "$CFG" <<'PY'
+import json, re, sys
+p = sys.argv[1]
+texte = open(p).read()
+try:
+    d = json.loads(texte)
+except ValueError:  # jsonc : on retire les lignes de commentaire
+    d = json.loads(re.sub(r'^\s*//.*$', '', texte, flags=re.M))
+LIMITES = {"qwen4-35b-moe": 1048576, "qwen3-8-27b": 196608, "gemma4-26b-moe": 131072}
+faits = []
+for fournisseur in (d.get("provider") or {}).values():
+    for nom, modele in (fournisseur.get("models") or {}).items():
+        if nom in LIMITES and isinstance(modele, dict):
+            limite = modele.setdefault("limit", {})
+            limite["context"] = LIMITES[nom]
+            limite.setdefault("output", 32768)
+            faits.append(f"{nom}={LIMITES[nom]}")
+if faits:
+    json.dump(d, open(p, "w"), indent=2, ensure_ascii=False)
+print("opencode-contexte :", ", ".join(faits) if faits else "aucun modele connu dans la config")
+PY
+CTXEOF
+chmod +x "$OC_WORK/opencode-contexte.sh"
 chown -R onyxia:users "$OC_WORK" 2>/dev/null || chown -R onyxia:onyxia "$OC_WORK" 2>/dev/null || true
+if [ "$(id -u)" = 0 ]; then
+  setsid runuser -u onyxia -- bash "$OC_WORK/opencode-contexte.sh" < /dev/null >> "$OC_WORK/contexte.log" 2>&1 &
+else
+  setsid bash "$OC_WORK/opencode-contexte.sh" < /dev/null >> "$OC_WORK/contexte.log" 2>&1 &
+fi
 
 # runuser -u (et pas -l) garde les variables d'environnement, dont les cles S3
 if [ "$(id -u)" = 0 ]; then

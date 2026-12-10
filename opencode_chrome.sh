@@ -1,0 +1,455 @@
+#!/bin/bash
+# =============================================================================
+# Script d'initialisation Onyxia / SSP Cloud : OpenCode + bureau avec Chrome
+# (meme chose que claude_desktop_opencode.sh, mais SANS Claude Desktop)
+# Reconstruit dans un service code-server :
+#   - un bureau Ubuntu ouvert dans le navigateur : Xvfb + fluxbox + x11vnc + websockify/noVNC
+#   - Google Chrome, lance dans ce bureau
+#   - tout est reinstallable hors ligne au demarrage suivant grace aux caches
+#     de paquets .deb conserves dans /home/onyxia/work (seul dossier persistant)
+#   - OpenCode : sauvegarde des conversations sur S3, commande oc-recherche,
+#     vraies limites de contexte et modele par defaut qwen4-35b-moe (voir plus bas)
+#
+# Acces au bureau     : https://<domaine-du-service>/proxy/6080/vnc.html
+# Log d'installation  : /home/onyxia/work/bureau-chrome/init.log
+# Relance manuelle    : bash /home/onyxia/work/bureau-chrome/run.sh
+# =============================================================================
+set -u
+
+# Dossier distinct de celui de claude_desktop_opencode.sh : son cache .deb
+# contient Claude Desktop, qu'on ne veut pas reinstaller ici.
+WORK=/home/onyxia/work/bureau-chrome
+RUN="$WORK/run.sh"
+
+mkdir -p "$WORK/debs/partial" "$WORK/browser-debs/partial" "$WORK/chrome-profile"
+
+# Si ce volume a deja servi avec claude_desktop_opencode.sh, on reprend le
+# profil Chrome existant (comptes connectes, favoris) au premier lancement.
+ANCIEN_PROFIL=/home/onyxia/work/claude-desktop/chrome-profile
+if [ -z "$(ls -A "$WORK/chrome-profile" 2>/dev/null)" ] && [ -n "$(ls -A "$ANCIEN_PROFIL" 2>/dev/null)" ]; then
+  cp -a "$ANCIEN_PROFIL/." "$WORK/chrome-profile/"
+fi
+
+# --- run.sh : script idempotent d'installation + demarrage ------------------
+cat > "$RUN" <<'RUNEOF'
+#!/usr/bin/env bash
+set -e
+WORK=/home/onyxia/work/bureau-chrome
+export DEBIAN_FRONTEND=noninteractive
+PKGS="xvfb x11vnc fluxbox novnc websockify xterm dbus-x11 curl wmctrl x11-utils libsecret-1-0"
+SUDO=sudo
+[ "$(id -u)" = 0 ] && SUDO=""
+
+need_install() {
+  ! command -v Xvfb          >/dev/null 2>&1 ||
+  ! command -v websockify    >/dev/null 2>&1
+}
+
+# --- 1. paquets du bureau ---------------------------------------------------
+if need_install && ls "$WORK"/debs/*.deb >/dev/null 2>&1; then
+  echo "[1/4] installation hors-ligne depuis le cache .deb"
+  $SUDO dpkg -i "$WORK"/debs/*.deb > /tmp/dpkg.log 2>&1 || $SUDO apt-get -y -f install
+fi
+
+if need_install; then
+  echo "[1/4] installation depuis les depots (les .deb sont mis en cache dans work)"
+  mkdir -p "$WORK/debs/partial"
+  APTCACHE="-o Dir::Cache::archives=$WORK/debs"
+  $SUDO apt-get update -qq
+  $SUDO apt-get $APTCACHE install -y --no-install-recommends $PKGS
+  $SUDO rm -rf "$WORK/debs/partial" "$WORK/debs/lock"
+  $SUDO chown -R "$(id -u):$(id -g)" "$WORK/debs" 2>/dev/null || true
+fi
+
+# --- 2. Google Chrome -------------------------------------------------------
+install_chrome_from_cache() {
+  echo "[2/4] Google Chrome : installation hors-ligne depuis le cache .deb"
+  $SUDO dpkg -i "$WORK"/browser-debs/*.deb > /tmp/dpkg-chrome.log 2>&1 || $SUDO apt-get -y -f install
+}
+
+install_chrome_from_web() {
+  echo "[2/4] Google Chrome : telechargement + installation"
+  mkdir -p "$WORK/browser-debs/partial"
+  local tmp; tmp="$(mktemp -d)"
+  curl -fsSLo "$tmp/google-chrome-stable_current_amd64.deb" https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+  $SUDO dpkg -i "$tmp/google-chrome-stable_current_amd64.deb" > /tmp/dpkg-chrome.log 2>&1 \
+    || $SUDO apt-get -o Dir::Cache::archives="$WORK/browser-debs" -y -f install
+  cp -n "$tmp/google-chrome-stable_current_amd64.deb" "$WORK/browser-debs/" 2>/dev/null || true
+  rm -rf "$tmp" "$WORK/browser-debs/partial" "$WORK/browser-debs/lock"
+  $SUDO chown -R "$(id -u):$(id -g)" "$WORK/browser-debs" 2>/dev/null || true
+}
+
+if ! command -v google-chrome-stable >/dev/null; then
+  if ls "$WORK"/browser-debs/*.deb >/dev/null 2>&1; then install_chrome_from_cache; fi
+  command -v google-chrome-stable >/dev/null || install_chrome_from_web
+fi
+
+# --- 3. profil Chrome persistant --------------------------------------------
+echo "[3/4] profil Chrome persistant"
+mkdir -p "$WORK/chrome-profile" "$HOME/.config"
+if [ -e "$HOME/.config/google-chrome" ] && [ ! -L "$HOME/.config/google-chrome" ]; then
+  mv "$HOME/.config/google-chrome" "$HOME/.config/google-chrome.bak.$(date +%s)"
+fi
+ln -sfn "$WORK/chrome-profile" "$HOME/.config/google-chrome"
+
+# --- 4. bureau + Chrome -----------------------------------------------------
+echo "[4/4] demarrage du bureau"
+export DISPLAY=:1
+pkill -f "Xvfb :1" || true
+pkill -f x11vnc || true
+pkill -f websockify || true
+pkill -f /opt/google/chrome/chrome || true
+sleep 2
+Xvfb :1 -screen 0 1600x900x24 >/tmp/xvfb.log 2>&1 &
+sleep 2
+fluxbox >/tmp/fluxbox.log 2>&1 &
+x11vnc -display :1 -forever -shared -nopw -rfbport 5901 >/tmp/x11vnc.log 2>&1 &
+sleep 2
+websockify --web=/usr/share/novnc 6080 localhost:5901 >/tmp/novnc.log 2>&1 &
+sleep 3
+setsid google-chrome-stable --no-sandbox --password-store=basic < /dev/null > /tmp/chrome.log 2>&1 &
+sleep 5
+echo "NPROC_CHROME=$(pgrep -cf /opt/google/chrome/chrome)"
+if [ -n "${VSCODE_PROXY_URI:-}" ]; then
+  echo "URL: $(echo "$VSCODE_PROXY_URI" | sed 's|{{port}}|6080|')vnc.html?path=proxy/6080/websockify&autoconnect=true&resize=remote"
+else
+  echo "URL: https://<domaine-du-service>/proxy/6080/vnc.html?path=proxy/6080/websockify&autoconnect=true&resize=remote"
+fi
+RUNEOF
+
+chmod +x "$RUN"
+chown -R onyxia:users "$WORK" 2>/dev/null || \
+  chown -R onyxia:onyxia "$WORK" 2>/dev/null || true
+
+# =============================================================================
+# OpenCode : conversations persistantes (pause ET suppression du service)
+#   - pause      : ~/.local/share/opencode pointe vers le volume persistant
+#                  /home/onyxia/work/opencode/data (comme pour Claude Code)
+#   - suppression: au demarrage, si le volume est vide, on restaure la derniere
+#                  sauvegarde S3 (s3://thomasfr/opencode/opencode-latest.tar.gz)
+#   - sauvegarde : envoi sur S3 toutes les 10 min, seulement si ca a change ;
+#                  on garde la derniere et l'avant-derniere version
+# Log : /home/onyxia/work/opencode/sauvegarde.log
+# Sauvegarde a la main      : bash /home/onyxia/work/opencode/opencode-backup.sh
+# Restaurer l'avant-derniere: bash /home/onyxia/work/opencode/opencode-backup.sh --restaurer-precedente
+# Chercher dans toutes les conversations : oc-recherche mot1 mot2
+# =============================================================================
+OC_WORK=/home/onyxia/work/opencode
+mkdir -p "$OC_WORK/data"
+
+cat > "$OC_WORK/opencode-backup.sh" <<'OCEOF'
+#!/bin/bash
+# Sauvegarde / restauration des conversations OpenCode vers S3.
+#   (sans argument)          une sauvegarde maintenant
+#   --loop                   une sauvegarde toutes les INTERVAL_MIN minutes, sans fin
+#   --init                   au demarrage : lien vers le volume, restauration si vide, puis --loop
+#   --restaurer-precedente   remet l'avant-derniere sauvegarde (OpenCode doit etre ferme)
+set -uo pipefail
+
+S3_DEST="${OPENCODE_S3_DEST:-s3://thomasfr/opencode}"
+OC_WORK=/home/onyxia/work/opencode
+DATA="$OC_WORK/data"
+LINK=/home/onyxia/.local/share/opencode
+INTERVAL_MIN="${INTERVAL_MIN:-10}"
+EMPREINTE="$OC_WORK/.derniere-empreinte"
+
+log() { echo "$(date '+%Y-%m-%d %H:%M') $*"; }
+
+# --- acces S3 : la commande aws est deja dans l'image, et les cles S3 sont
+#     dans les variables d'environnement du service (AWS_ENDPOINT_URL, etc.)
+verifier_s3() {
+  if ! command -v aws >/dev/null 2>&1; then log "ERREUR : commande aws absente"; return 1; fi
+  if [ -z "${AWS_ACCESS_KEY_ID:-}" ]; then log "ERREUR : identifiants S3 absents de l'environnement"; return 1; fi
+}
+s3() { aws s3 "$@" --only-show-errors; }
+
+# --- copie propre d'une base SQLite, meme si OpenCode ecrit dedans ---------
+copier_base() {
+  if command -v sqlite3 >/dev/null 2>&1; then
+    sqlite3 "$1" ".backup '$2'"
+  else
+    python3 -c 'import sqlite3,sys
+s=sqlite3.connect(sys.argv[1]); d=sqlite3.connect(sys.argv[2]); s.backup(d); d.close(); s.close()' "$1" "$2"
+  fi
+}
+
+# --- une sauvegarde (dans un sous-shell : le dossier temporaire est toujours efface)
+sauvegarder() (
+  [ -n "$(ls -A "$DATA" 2>/dev/null)" ] || { log "rien a sauvegarder (dossier vide)"; exit 0; }
+  tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+  mkdir -p "$tmp/opencode"
+  # fichiers ordinaires, sans journaux, instantanes ni bases (copiees a part)
+  tar -C "$DATA" --exclude='./log' --exclude='./snapshot' \
+      --exclude='./*.db' --exclude='./*.db-wal' --exclude='./*.db-shm' -cf - . \
+    | tar -C "$tmp/opencode" -xf - || exit 1
+  for db in "$DATA"/*.db; do
+    [ -e "$db" ] && { copier_base "$db" "$tmp/opencode/$(basename "$db")" || exit 1; }
+  done
+  emp=$(cd "$tmp/opencode" && find . -type f -print0 | sort -z | xargs -0 -r sha256sum | sha256sum | cut -d' ' -f1)
+  if [ -f "$EMPREINTE" ] && [ "$(cat "$EMPREINTE")" = "$emp" ]; then
+    log "pas de changement, rien envoye"; exit 0
+  fi
+  tar -C "$tmp" -czf "$tmp/opencode-latest.tar.gz" opencode || exit 1
+  s3 cp "$S3_DEST/opencode-latest.tar.gz" "$S3_DEST/opencode-previous.tar.gz" >/dev/null 2>&1 || true
+  s3 cp "$tmp/opencode-latest.tar.gz" "$S3_DEST/opencode-latest.tar.gz" || { log "ERREUR envoi S3"; exit 1; }
+  echo "$emp" > "$EMPREINTE"
+  log "sauvegarde envoyee ($(du -h "$tmp/opencode-latest.tar.gz" | cut -f1))"
+)
+
+# --- restaurer une archive S3 dans le volume --------------------------------
+restaurer() (
+  archive="$1"
+  aws s3 ls "$S3_DEST/$archive" >/dev/null 2>&1 || { log "aucune sauvegarde $archive sur S3"; exit 0; }
+  tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+  s3 cp "$S3_DEST/$archive" "$tmp/a.tar.gz" && tar -xzf "$tmp/a.tar.gz" -C "$tmp" || { log "ERREUR telechargement"; exit 1; }
+  if [ -n "$(ls -A "$DATA" 2>/dev/null)" ]; then
+    mv "$DATA" "$DATA.avant-restauration-$(date +%Y%m%d-%H%M%S)"
+    mkdir -p "$DATA"
+  fi
+  cp -a "$tmp/opencode/." "$DATA/"
+  rm -f "$EMPREINTE"
+  log "conversations restaurees depuis $archive"
+)
+
+# --- au demarrage : ~/.local/share/opencode -> volume persistant -----------
+lier_au_volume() {
+  mkdir -p "$DATA" "$(dirname "$LINK")"
+  if [ -e "$LINK" ] && [ ! -L "$LINK" ]; then
+    cp -an "$LINK/." "$DATA/" 2>/dev/null     # fusionne sans ecraser
+    mv "$LINK" "$LINK.bak.$(date +%s)"
+  fi
+  ln -sfn "$DATA" "$LINK"
+}
+
+case "${1:-}" in
+  --init)
+    lier_au_volume                 # d'abord : protege deja contre la pause, meme sans S3
+    verifier_s3 || exit 1
+    if [ -z "$(find "$DATA" -maxdepth 1 \( -name '*.db' -o -name storage \) -print -quit 2>/dev/null)" ]; then
+      log "volume vide : on cherche une sauvegarde S3"
+      restaurer opencode-latest.tar.gz
+    else
+      log "conversations deja presentes sur le volume, pas de restauration"
+    fi
+    exec bash "$0" --loop ;;
+  --loop)
+    exec 9>"$OC_WORK/.verrou"
+    flock -n 9 || { log "une sauvegarde automatique tourne deja"; exit 0; }
+    log "sauvegarde automatique toutes les $INTERVAL_MIN min vers $S3_DEST"
+    while true; do
+      verifier_s3 && sauvegarder || log "echec, nouvel essai au prochain tour"
+      sleep $((INTERVAL_MIN * 60))
+    done ;;
+  --restaurer-precedente)
+    pgrep -x opencode >/dev/null && { echo "Ferme OpenCode d'abord."; exit 1; }
+    verifier_s3 && restaurer opencode-previous.tar.gz ;;
+  *)
+    verifier_s3 && sauvegarder ;;
+esac
+OCEOF
+chmod +x "$OC_WORK/opencode-backup.sh"
+
+# --- oc-recherche : chercher dans TOUTES les conversations OpenCode ----------
+# (OpenCode ne montre que celles du dossier courant). Usage : oc-recherche mot1 mot2
+cat > "$OC_WORK/oc-recherche" <<'PYEOF'
+#!/usr/bin/env python3
+"""oc-recherche : cherche dans toutes les conversations OpenCode, quel que soit
+le dossier où elles ont été commencées.
+
+  oc-recherche mot1 [mot2 ...]   conversations qui contiennent tous ces mots
+  oc-recherche                   liste toutes les conversations, les plus récentes d'abord
+Options :
+  -n N        nombre maximum de conversations affichées (défaut 20)
+  --outils    cherche aussi dans les commandes et résultats des outils
+  --base F    autre fichier de base (défaut ~/.local/share/opencode/opencode.db)
+
+La recherche ignore majuscules et accents. À la fin, tape le numéro d'une
+conversation pour la rouvrir dans OpenCode, dans son dossier d'origine.
+"""
+import argparse, json, os, shlex, signal, sqlite3, sys, unicodedata
+from datetime import datetime
+
+GRAS, JAUNE, GRIS, FIN = ("\033[1m", "\033[33m", "\033[90m", "\033[0m") if sys.stdout.isatty() else ("",) * 4
+
+
+def simplifier(texte):
+    """minuscules, sans accents : 'Éléphant' -> 'elephant' (même longueur)"""
+    t = unicodedata.normalize("NFD", texte.lower())
+    return "".join(c for c in t if unicodedata.category(c) != "Mn")
+
+
+def extrait(texte, mot, largeur=70):
+    """un bout du texte autour du premier mot trouvé, mot surligné"""
+    simple = simplifier(texte)
+    # simplifier() peut changer la longueur avec certains caractères : on se cale sur le texte simplifié
+    i = simple.find(mot)
+    base = simple if len(simple) != len(texte) else texte
+    debut, fin = max(0, i - largeur), min(len(base), i + len(mot) + largeur)
+    morceau = base[debut:i] + JAUNE + base[i:i + len(mot)] + FIN + base[i + len(mot):fin]
+    morceau = " ".join(morceau.split())
+    return ("…" if debut else "") + morceau + ("…" if fin < len(base) else "")
+
+
+def textes_de_la_partie(type_, data, avec_outils):
+    if type_ in ("text", "reasoning"):
+        return [data.get("text") or ""]
+    if avec_outils and type_ == "tool":
+        return [json.dumps(data.get("state", data), ensure_ascii=False)]
+    return []
+
+
+def main():
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)   # pas d'erreur avec | head
+    p = argparse.ArgumentParser(add_help=False)
+    p.add_argument("mots", nargs="*")
+    p.add_argument("-n", type=int, default=20)
+    p.add_argument("--outils", action="store_true")
+    p.add_argument("--base", default=os.path.expanduser("~/.local/share/opencode/opencode.db"))
+    p.add_argument("-h", "--help", action="store_true")
+    a = p.parse_args()
+    if a.help:
+        print(__doc__); return
+    if not os.path.exists(a.base):
+        sys.exit(f"Base introuvable : {a.base}")
+
+    # lecture seule : on ne touche jamais aux conversations
+    db = sqlite3.connect(f"file:{a.base}?mode=ro", uri=True)
+    mots = [simplifier(m) for m in a.mots]
+
+    sessions = {}
+    for sid, titre, dossier, parent, maj, archive in db.execute(
+            "select id, title, directory, parent_id, time_updated, time_archived from session_v2"):
+        sessions[sid] = dict(id=sid, titre=titre or "(sans titre)", dossier=dossier or "?",
+                             parent=parent, maj=maj or 0, archive=archive, textes=[(simplifier(titre or ""), titre or "")])
+
+    # messages de l'utilisateur (leur texte est dans le message lui-même)
+    for sid, data in db.execute("select session_id, data from session_message where type='user'"):
+        if sid in sessions:
+            t = json.loads(data).get("text") or ""
+            if t:
+                sessions[sid]["textes"].append((simplifier(t), t))
+    # réponses (leur texte est découpé en morceaux)
+    for sid, type_, data in db.execute("select session_id, type, data from session_part"):
+        if sid in sessions:
+            for t in textes_de_la_partie(type_, json.loads(data), a.outils):
+                if t:
+                    sessions[sid]["textes"].append((simplifier(t), t))
+
+    trouves = []
+    for s in sessions.values():
+        tout = "\n".join(simple for simple, _ in s["textes"])
+        if all(m in tout for m in mots):
+            s["occurrences"] = sum(tout.count(m) for m in mots) if mots else 0
+            trouves.append(s)
+    trouves.sort(key=lambda s: s["maj"], reverse=True)
+
+    if not trouves:
+        print("Aucune conversation trouvée."); return
+    print(f"{len(trouves)} conversation(s) trouvée(s)" + (f", {a.n} affichées" if len(trouves) > a.n else "") + "\n")
+    trouves = trouves[:a.n]
+    for i, s in enumerate(trouves, 1):
+        date = datetime.fromtimestamp(s["maj"] / 1000).strftime("%d/%m/%Y %H:%M") if s["maj"] else "?"
+        notes = []
+        if s["parent"]: notes.append("sous-conversation")
+        if s["archive"]: notes.append("archivée")
+        if not os.path.isdir(s["dossier"]): notes.append("dossier absent")
+        print(f"{GRAS}[{i}] {s['titre']}{FIN}  {GRIS}{date}" + (f"  ({', '.join(notes)})" if notes else "") + FIN)
+        print(f"    dossier : {s['dossier']}")
+        if mots:
+            montres = 0
+            for simple, original in s["textes"][1:]:
+                m = next((m for m in mots if m in simple), None)
+                if m:
+                    print(f"    · {extrait(original, m)}")
+                    montres += 1
+                    if montres == 2: break
+        print(f"    {GRIS}rouvrir : cd {shlex.quote(s['dossier'])} && opencode --session {s['id']}{FIN}\n")
+
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        try:
+            choix = input("Numéro de la conversation à rouvrir (Entrée pour quitter) : ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print(); return
+        if choix.isdigit() and 1 <= int(choix) <= len(trouves):
+            s = trouves[int(choix) - 1]
+            dossier = s["dossier"] if os.path.isdir(s["dossier"]) else os.path.expanduser("~")
+            if dossier != s["dossier"]:
+                print(f"Le dossier {s['dossier']} n'existe plus : ouverture depuis {dossier}.")
+            os.chdir(dossier)
+            os.execvp("opencode", ["opencode", "--session", s["id"]])
+
+
+if __name__ == "__main__":
+    main()
+PYEOF
+chmod +x "$OC_WORK/oc-recherche"
+sudo ln -sf "$OC_WORK/oc-recherche" /usr/local/bin/oc-recherche 2>/dev/null || \
+  ln -sf "$OC_WORK/oc-recherche" /usr/local/bin/oc-recherche 2>/dev/null || true
+
+# --- opencode-contexte : vraie taille de contexte des modeles SSP Cloud -------
+# SSP Cloud ecrit ~/.config/opencode/opencode.jsonc au demarrage, avec des
+# modeles sans limite declaree : OpenCode suppose alors 200 000 tokens.
+# On y inscrit les vraies limites du serveur llm.lab.sspcloud.fr (mesurees le
+# 2026-12-09 : le serveur renvoie sa limite exacte quand on lui envoie un texte
+# trop long). L'interface d'OpenCode calcule ainsi le % de contexte utilise sur
+# 1 million pour qwen4-35b-moe. Le script attend que le fichier existe (jusqu'a
+# 10 min), garde une copie (opencode.jsonc.avant-contexte) et peut etre relance.
+# qwen4-35b-moe devient aussi le modele par defaut (sinon SSP Cloud met qwen3),
+# en mode de reflexion « high » (suffixe #high, affiche en bas de l'ecran d'OpenCode).
+# Relance manuelle : bash /home/onyxia/work/opencode/opencode-contexte.sh
+cat > "$OC_WORK/opencode-contexte.sh" <<'CTXEOF'
+#!/bin/bash
+CFG="${OPENCODE_CFG:-/home/onyxia/.config/opencode/opencode.jsonc}"
+for _ in $(seq 1 120); do [ -s "$CFG" ] && break; sleep 5; done
+[ -s "$CFG" ] || { echo "opencode-contexte : $CFG introuvable, rien a faire"; exit 0; }
+[ -e "$CFG.avant-contexte" ] || cp "$CFG" "$CFG.avant-contexte"
+python3 - "$CFG" <<'PY'
+import json, re, sys
+p = sys.argv[1]
+texte = open(p).read()
+try:
+    d = json.loads(texte)
+except ValueError:  # jsonc : on retire les lignes de commentaire
+    d = json.loads(re.sub(r'^\s*//.*$', '', texte, flags=re.M))
+LIMITES = {"qwen4-35b-moe": 1048576, "qwen3-8-27b": 196608, "gemma4-26b-moe": 131072}
+faits = []
+for nom_fournisseur, fournisseur in (d.get("provider") or {}).items():
+    for nom, modele in (fournisseur.get("models") or {}).items():
+        if nom in LIMITES and isinstance(modele, dict):
+            limite = modele.setdefault("limit", {})
+            limite["context"] = LIMITES[nom]
+            limite.setdefault("output", 32768)
+            faits.append(f"{nom}={LIMITES[nom]}")
+            if nom == "qwen4-35b-moe":  # le modele au contexte d'1 million devient celui par defaut
+                d["model"] = f"{nom_fournisseur}/{nom}#high"  # niveau de reflexion « high »
+                faits.append(f"modele par defaut={d['model']}")
+if faits:
+    json.dump(d, open(p, "w"), indent=2, ensure_ascii=False)
+print("opencode-contexte :", ", ".join(faits) if faits else "aucun modele connu dans la config")
+PY
+CTXEOF
+chmod +x "$OC_WORK/opencode-contexte.sh"
+chown -R onyxia:users "$OC_WORK" 2>/dev/null || chown -R onyxia:onyxia "$OC_WORK" 2>/dev/null || true
+if [ "$(id -u)" = 0 ]; then
+  setsid runuser -u onyxia -- bash "$OC_WORK/opencode-contexte.sh" < /dev/null >> "$OC_WORK/contexte.log" 2>&1 &
+else
+  setsid bash "$OC_WORK/opencode-contexte.sh" < /dev/null >> "$OC_WORK/contexte.log" 2>&1 &
+fi
+
+# runuser -u (et pas -l) garde les variables d'environnement, dont les cles S3
+if [ "$(id -u)" = 0 ]; then
+  setsid runuser -u onyxia -- bash "$OC_WORK/opencode-backup.sh" --init < /dev/null >> "$OC_WORK/sauvegarde.log" 2>&1 &
+else
+  setsid bash "$OC_WORK/opencode-backup.sh" --init < /dev/null >> "$OC_WORK/sauvegarde.log" 2>&1 &
+fi
+echo "OpenCode : restauration + sauvegarde automatique lancees (voir $OC_WORK/sauvegarde.log)"
+
+# --- lancement en arriere-plan pour ne pas retarder le demarrage du service --
+if [ "$(id -u)" = 0 ]; then
+  setsid runuser -l onyxia -c "bash $RUN" < /dev/null > "$WORK/init.log" 2>&1 &
+else
+  setsid bash "$RUN" < /dev/null > "$WORK/init.log" 2>&1 &
+fi
+
+echo "Bureau + Chrome : installation lancee en arriere-plan (voir $WORK/init.log)"
+exit 0

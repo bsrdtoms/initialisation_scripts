@@ -133,6 +133,11 @@ chown -R onyxia:users "$WORK" 2>/dev/null || \
 # Sauvegarde a la main      : bash /home/onyxia/work/opencode/opencode-backup.sh
 # Restaurer l'avant-derniere: bash /home/onyxia/work/opencode/opencode-backup.sh --restaurer-precedente
 # Chercher dans toutes les conversations : oc-recherche mot1 mot2
+#
+# Plusieurs services en meme temps : chaque conversation est aussi enregistree
+# separement sur S3 et ne peut etre ouverte que sur un service a la fois.
+# Voir qui a ouvert quoi : oc-conversations etat
+# Journal : /home/onyxia/work/opencode/conversations/journal.log
 # =============================================================================
 OC_WORK=/home/onyxia/work/opencode
 mkdir -p "$OC_WORK/data"
@@ -231,6 +236,8 @@ case "${1:-}" in
     else
       log "conversations deja presentes sur le volume, pas de restauration"
     fi
+    # partage des conversations entre services, une fois la restauration terminee
+    setsid python3 "$OC_WORK/oc-conversations" --boucle < /dev/null &
     exec bash "$0" --loop ;;
   --loop)
     exec 9>"$OC_WORK/.verrou"
@@ -248,6 +255,543 @@ case "${1:-}" in
 esac
 OCEOF
 chmod +x "$OC_WORK/opencode-backup.sh"
+
+# --- oc-conversations : une conversation = un seul service a la fois ---------
+cat > "$OC_WORK/oc-conversations" <<'CONVEOF'
+#!/usr/bin/env python3
+"""oc-conversations : partage les conversations OpenCode entre plusieurs services,
+et garantit que chacune n'est ouverte que sur un seul service à la fois.
+
+  oc-conversations etat                    montre les conversations réservées, et par quel service
+  oc-conversations reserver ID [--pid P]   réserve la conversation pour ce service (0 oui, 1 non,
+                                           3 oui mais elle vient d'être mise à jour, 4 S3 injoignable)
+  oc-conversations liberer ID --pid P      le programme P a refermé la conversation
+  oc-conversations --boucle                synchronise en continu (lancé au démarrage du service)
+
+Sur S3, dans s3://.../opencode/ :
+  conversations/ID.json.gz   dernière version de chaque conversation (avec ses sous-conversations)
+  precedentes/ID.json.gz     version d'avant
+  supprimees/ID.json.gz      conversations supprimées dans OpenCode
+  verrous/ID.json            qui a réservé la conversation
+
+La réservation repose sur l'écriture conditionnelle de S3 : « écris ce fichier
+seulement s'il n'a pas changé depuis que je l'ai lu ». Si deux services demandent
+la même conversation au même instant, un seul réussit. Un service qui s'arrête
+sans prévenir ne renouvelle plus ses réservations : elles expirent en 5 minutes.
+"""
+import contextlib, fcntl, gzip, hashlib, hmac, http.client, json, os, pwd, socket, sqlite3, subprocess, sys, tempfile, time, urllib.parse
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from xml.etree import ElementTree
+
+os.environ["HOME"] = MAISON = pwd.getpwuid(os.getuid()).pw_dir
+OC = "/home/onyxia/work/opencode"
+BASE = f"{MAISON}/.local/share/opencode/opencode.db"
+DOSSIER = f"{OC}/conversations"
+OUVERTES = "/tmp/oc-ouvertes"            # un fichier par conversation affichée : ID.numéro-du-programme
+MOI = socket.gethostname()               # le nom du service, différent pour chacun
+SEAU, _, PREFIXE = os.environ.get("OPENCODE_S3_DEST", "s3://thomasfr/opencode").removeprefix("s3://").partition("/")
+PREFIXE = PREFIXE.strip("/") + "/" if PREFIXE.strip("/") else ""
+EXPIRATION = int(os.environ.get("OC_EXPIRATION", 300))   # secondes sans nouvelles avant qu'une réservation soit libre
+RENOUVELER = EXPIRATION / 5
+PAUSE = int(os.environ.get("OC_PAUSE", 20))
+ENVOI_EN_COURS = 300                     # pendant que le modèle travaille, un envoi toutes les 5 min au plus
+
+
+def log(*mots):
+    with open(f"{DOSSIER}/journal.log", "a") as f:
+        print(datetime.now().strftime("%Y-%m-%d %H:%M:%S"), *mots, file=f)
+
+
+# --- S3 ----------------------------------------------------------------------
+class ErreurS3(Exception): pass
+class DejaChange(Exception): pass        # l'écriture conditionnelle a été refusée
+
+
+def s3(methode, cle="", corps=b"", parametres={}, **entetes):
+    """une requête S3 signée (version 4) ; rend (contenu, en-têtes), ou None si le fichier n'existe pas.
+    On n'utilise pas la commande aws : quand SSP Cloud refuse une écriture conditionnelle,
+    elle reste bloquée plusieurs minutes au lieu de le dire."""
+    env = os.environ
+    url = urllib.parse.urlsplit(env.get("AWS_ENDPOINT_URL") or "https://" + env.get("AWS_S3_ENDPOINT", "minio.lab.sspcloud.fr"))
+    region = env.get("AWS_DEFAULT_REGION") or "us-east-1"
+    chemin = urllib.parse.quote(f"/{SEAU}/{PREFIXE + cle if cle else ''}".rstrip("/"))
+    requete = "&".join(f"{k}={urllib.parse.quote(v, safe='')}" for k, v in sorted(parametres.items()))
+    instant = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    h = {k.replace("_", "-"): v for k, v in entetes.items()}
+    h.update({"host": url.netloc, "x-amz-date": instant, "x-amz-content-sha256": hashlib.sha256(corps).hexdigest()})
+    if env.get("AWS_SESSION_TOKEN"): h["x-amz-security-token"] = env["AWS_SESSION_TOKEN"]
+    noms = ";".join(sorted(h))
+    a_signer = "\n".join([methode, chemin, requete, *(f"{k}:{h[k]}" for k in sorted(h)), "", noms, h["x-amz-content-sha256"]])
+    portee = f"{instant[:8]}/{region}/s3/aws4_request"
+    cle_s = ("AWS4" + env.get("AWS_SECRET_ACCESS_KEY", "")).encode()
+    for morceau in portee.split("/"): cle_s = hmac.digest(cle_s, morceau.encode(), "sha256")
+    texte = f"AWS4-HMAC-SHA256\n{instant}\n{portee}\n{hashlib.sha256(a_signer.encode()).hexdigest()}"
+    h["authorization"] = (f"AWS4-HMAC-SHA256 Credential={env.get('AWS_ACCESS_KEY_ID', '')}/{portee}, "
+                          f"SignedHeaders={noms}, Signature={hmac.new(cle_s, texte.encode(), 'sha256').hexdigest()}")
+    connexion = (http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection)(url.netloc, timeout=30)
+    try:
+        connexion.request(methode, chemin + ("?" + requete if requete else ""), corps, h)
+        r = connexion.getresponse(); contenu = r.read()
+    except (OSError, http.client.HTTPException) as e: raise ErreurS3(f"{type(e).__name__} {e}")
+    finally: connexion.close()
+    if r.status in (200, 204) and b"<Error>" not in contenu[:300]: return contenu, r.headers
+    if r.status in (409, 412): raise DejaChange()
+    if r.status == 404 and b"NoSuchBucket" not in contenu: return None
+    raise ErreurS3(f"réponse {r.status} : {contenu[:300].decode(errors='replace')}")
+
+
+def lister(dossier):
+    """{identifiant: version du fichier} pour tous les fichiers d'un dossier S3"""
+    fichiers, suite = {}, {}
+    while True:
+        page = ElementTree.fromstring(s3("GET", parametres={"list-type": "2", "prefix": f"{PREFIXE}{dossier}/", **suite})[0])
+        for o in page.iterfind("{*}Contents"):
+            fichiers[o.findtext("{*}Key").rsplit("/", 1)[1].split(".")[0]] = o.findtext("{*}ETag")
+        if page.findtext("{*}IsTruncated") != "true": return fichiers
+        suite = {"continuation-token": page.findtext("{*}NextContinuationToken")}
+
+
+def ecrire(cle, contenu, version):
+    """écrit seulement si le fichier est toujours dans cette version (None : seulement s'il n'existe pas)"""
+    r = s3("PUT", cle, contenu, **({"if_match": version} if version else {"if_none_match": "*"}))
+    if r is None: raise DejaChange()             # le fichier attendu n'existe plus
+    return r[1]["ETag"]
+
+
+def lire(cle):
+    """(contenu, version, âge en secondes selon l'horloge de S3) ou None"""
+    r = s3("GET", cle)
+    if r is None: return None
+    ecrit, maintenant = (parsedate_to_datetime(r[1][x]) for x in ("Last-Modified", "Date"))
+    return r[0], r[1]["ETag"], (maintenant - ecrit).total_seconds()
+
+
+def copier(source, cle):
+    s3("PUT", cle, x_amz_copy_source=urllib.parse.quote(f"/{SEAU}/{PREFIXE}{source}"))
+
+
+# --- mémoire de ce service : ce qui a déjà été échangé avec S3 -----------------
+class Etat:
+    def __init__(self):
+        try: d = json.load(open(f"{DOSSIER}/etat.json"))
+        except (OSError, ValueError): d = {}
+        base = os.stat(BASE).st_ino if os.path.exists(BASE) else None
+        if d.get("base") != base:            # base remplacée (restauration) : on ne suppose plus rien d'elle
+            d["conversations"] = {}
+        self.base, self.conversations, self.verrous = base, d.get("conversations", {}), d.get("verrous", {})
+
+    def garder(self):
+        tmp = f"{DOSSIER}/etat.json.tmp"
+        with open(tmp, "w") as f:
+            json.dump(dict(base=self.base, conversations=self.conversations, verrous=self.verrous), f)
+        os.replace(tmp, f"{DOSSIER}/etat.json")
+
+
+@contextlib.contextmanager
+def seul():
+    """un seul oc-conversations à la fois agit dans ce service"""
+    with open(f"{DOSSIER}/.verrou", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        etat = Etat()
+        try: yield etat
+        finally: etat.garder()
+
+
+# --- conversations locales -----------------------------------------------------
+def base(requete, *parametres):
+    if not os.path.exists(BASE): return []
+    db = sqlite3.connect(f"file:{BASE}?mode=ro", uri=True, timeout=20)
+    try: return db.execute(requete, parametres).fetchall()
+    except sqlite3.OperationalError as e:
+        if "no such table" in str(e): return []
+        raise
+    finally: db.close()
+
+
+def racine(sid):
+    """la conversation principale à laquelle appartient cette (sous-)conversation, ou None"""
+    while True:
+        r = base("select parent_id from session_v2 where id = ?", sid)
+        if not r: return None
+        if not r[0][0]: return sid
+        sid = r[0][0]
+
+
+def famille(sid):
+    """la conversation puis ses sous-conversations, les parents d'abord"""
+    ids = [sid]
+    for i in ids: ids += [x for x, in base("select id from session_v2 where parent_id = ? order by id", i)]
+    return ids
+
+
+def contenu(sid):
+    """de quoi comparer deux versions : titres et identifiants des messages terminés"""
+    c = {}
+    for i in famille(sid):
+        titre, archive = base("select title, time_archived from session_v2 where id = ?", i)[0]
+        c[i] = [titre, bool(archive), [m for m, in base(
+            "select id from session_message where session_id = ? and not (type = 'assistant' and"
+            " json_extract(data, '$.time.completed') is null) and not (type in ('shell', 'compaction') and"
+            " json_extract(data, '$.status') = 'running') order by seq", i)]]
+    return c
+
+
+def signature(c): return hashlib.sha256(json.dumps(c, sort_keys=True).encode()).hexdigest()
+def messages(c): return {m for _, _, ms in c.values() for m in ms}
+
+
+def occupee(sid):
+    """vrai si le modèle est en train de travailler dans cette conversation"""
+    marques = ",".join("?" * len(f := famille(sid)))
+    r = base(f"select 1 from session_v2 s where id in ({marques}) and time_busy is not null and"
+             " (time_idle is null or time_busy > time_idle) and"
+             " (select max(time_updated) from session_message where session_id = s.id) > ?", *f, (time.time() - 1800) * 1000)
+    return bool(r) and subprocess.run(["pgrep", "-x", r"opencode(\.exe)?"], stdout=subprocess.DEVNULL).returncode == 0
+
+
+def ouvertes():
+    """conversations affichées en ce moment par un programme encore vivant"""
+    ids = set()
+    for nom in os.listdir(OUVERTES):
+        sid, _, pid = nom.rpartition(".")
+        if os.path.exists(f"/proc/{pid}"): ids.add(sid)
+        else:
+            with contextlib.suppress(OSError): os.remove(f"{OUVERTES}/{nom}")
+    return ids
+
+
+def opencode(*args):
+    # sans serveur OpenCode déjà lancé, on en utilise un privé, le temps de la commande
+    travail = f"{MAISON}/work" if os.path.isdir(f"{MAISON}/work") else MAISON
+    options = dict(cwd=travail, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=300)
+    seul_ = [] if subprocess.run(["opencode", "service", "status"], **options).stdout.startswith("http") else ["--standalone"]
+    r = subprocess.run(["opencode", *args, *seul_], **options)
+    if r.returncode: raise RuntimeError(f"opencode {' '.join(args[:2])} : {(r.stderr or r.stdout).strip()[-300:]}")
+    return r.stdout
+
+
+def exporter(sid):
+    c = contenu(sid)
+    maj = {i: base("select time_updated from session_v2 where id = ?", i)[0][0] for i in c}
+    return c, gzip.compress(json.dumps(dict(version=1, service=MOI, contenu=c, maj=maj, exports=[
+        json.loads(opencode("session", "export", i)) for i in c]), ensure_ascii=False).encode(), 6)
+
+
+# --- réservation -----------------------------------------------------------------
+def reserver(etat, sid):
+    """(True, None) si la conversation est réservée pour ce service, sinon (False, qui l'a)"""
+    cle = f"verrous/{sid}.json"
+    for _ in range(4):
+        mien = etat.verrous.get(sid)
+        if mien and time.time() - mien["vu"] < RENOUVELER: return True, None
+        depuis = mien["depuis"] if mien else time.time()
+        version = mien["version"] if mien else None
+        if not mien:
+            actuel = lire(cle)
+            if actuel:
+                qui, version, age = json.loads(actuel[0]), actuel[1], actuel[2]
+                if qui["service"] not in (None, MOI) and age < EXPIRATION: return False, dict(qui, age=age)
+        try:
+            debut = time.time()
+            version = ecrire(cle, json.dumps(dict(service=MOI, depuis=depuis, ouverte=sid in ouvertes() or occupee(sid))).encode(), version)
+            etat.verrous[sid] = dict(version=version, vu=debut, depuis=depuis); etat.garder()
+            return True, None
+        except DejaChange:                   # quelqu'un d'autre vient d'écrire : on relit
+            etat.verrous.pop(sid, None)
+    return False, dict(service="un autre service", depuis=time.time(), age=0)
+
+
+def liberer(etat, sid):
+    mien = etat.verrous.pop(sid, None)
+    if mien:
+        with contextlib.suppress(DejaChange):
+            ecrire(f"verrous/{sid}.json", json.dumps(dict(service=None)).encode(), mien["version"])
+        etat.garder()
+
+
+# --- échanges ---------------------------------------------------------------------
+def envoyer(etat, sid, version):
+    """envoie la conversation (déjà réservée) ; version : celle qu'on remplace sur S3"""
+    c, archive = exporter(sid)
+    if version:
+        copier(f"conversations/{sid}.json.gz", f"precedentes/{sid}.json.gz")
+    nouvelle = ecrire(f"conversations/{sid}.json.gz", archive, version)
+    etat.conversations[sid] = dict(version=nouvelle, signature=signature(c), envoi=time.time()); etat.garder()
+    log("envoyee", sid)
+
+
+def recevoir(etat, sid):
+    """remplace la conversation locale par celle de S3 ; rend 'recue', 'identique' ou 'a-envoyer'"""
+    r = lire(f"conversations/{sid}.json.gz")
+    if not r: return "identique"
+    paquet, version = json.loads(gzip.decompress(r[0])), r[1]
+    connue = etat.conversations.get(sid)
+    if racine(sid):
+        ici, la_bas = contenu(sid), paquet["contenu"]
+        a_jour = dict(version=version, signature=signature(la_bas), envoi=0)
+        if signature(ici) == signature(la_bas):
+            etat.conversations[sid] = a_jour; etat.garder(); return "identique"
+        if not connue or connue["signature"] != signature(ici):      # modifiée ici aussi
+            if messages(ici) > messages(la_bas):
+                etat.conversations[sid] = a_jour; etat.garder(); return "a-envoyer"
+            if not messages(ici) <= messages(la_bas):
+                copie = f"{DOSSIER}/conflits/{sid}-{datetime.now():%Y%m%d-%H%M%S}.json.gz"
+                with open(copie, "wb") as f: f.write(exporter(sid)[1])
+                log("CONFLIT", sid, ": modifiee sur deux services ; la version d'ici est gardee dans", copie)
+        etat.conversations.pop(sid, None); etat.garder()             # si on s'arrête ici, elle sera redemandée
+        opencode("session", "delete", sid)
+    for e in paquet["exports"]:
+        dossier = e["info"]["location"]["directory"]
+        if not os.path.isdir(dossier):
+            dossier = f"{MAISON}/work" if os.path.isdir(f"{MAISON}/work") else MAISON
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
+            json.dump(e, f); f.flush()
+            opencode("session", "import", f.name, "--directory", dossier)
+    db = sqlite3.connect(BASE, timeout=30)       # OpenCode met la date du jour : on remet la vraie
+    with db: db.executemany("update session_v2 set time_updated = ? where id = ?", [(t, i) for i, t in paquet["maj"].items()])
+    db.close()
+    etat.base = os.stat(BASE).st_ino
+    etat.conversations[sid] = dict(version=version, signature=signature(contenu(sid)), envoi=0); etat.garder()
+    log("recue", sid)
+    return "recue"
+
+
+def refus(qui):
+    depuis = datetime.fromtimestamp(qui.get("depuis") or time.time()).strftime("%H:%M")
+    return (f"Cette conversation est déjà ouverte sur le service {qui['service']} (depuis {depuis}). "
+            "Ferme-la là-bas pour l'ouvrir ici. Si ce service est arrêté, elle sera libre dans moins de 5 minutes.")
+
+
+def commande_reserver(sid, pid):
+    r = racine(sid)
+    if not r: return 0                           # conversation pas encore enregistrée par OpenCode
+    marque = f"{OUVERTES}/{r}.{pid}" if pid else None
+    if marque: open(marque, "w").close()         # avant tout, pour qu'elle ne soit pas libérée entre-temps
+    limite = time.time() + 15
+    while True:
+        with seul() as etat:
+            try: code, texte, attendre = essayer_reserver(etat, r, pid)
+            except ErreurS3 as e:
+                log("S3 injoignable :", e)
+                code, attendre = 4, False
+                texte = "Stockage S3 injoignable : impossible de vérifier si cette conversation est ouverte ailleurs."
+        if not attendre or time.time() > limite: break
+        time.sleep(1)                            # l'autre service finit seulement de l'enregistrer
+    if code == 1 and marque: os.remove(marque)
+    if texte: print(texte)
+    return code
+
+
+def essayer_reserver(etat, r, pid):
+    """(code, message, vrai s'il vaut la peine d'attendre un peu)"""
+    deja = r in etat.verrous and time.time() - etat.verrous[r]["vu"] < EXPIRATION
+    ok, qui = reserver(etat, r)
+    if not ok: return 1, refus(qui), not qui.get("ouverte", True)
+    if deja: return 0, "", False
+    version = lister("conversations").get(r)
+    if not version or version == etat.conversations.get(r, {}).get("version"): return 0, "", False
+    if pid: return 3 if recevoir(etat, r) == "recue" else 0, "", False
+    liberer(etat, r)                             # message en cours d'envoi : trop tard pour la remplacer
+    return 1, "Cette conversation a été modifiée sur un autre service. Quitte-la puis rouvre-la pour voir la suite.", False
+
+
+def commande_liberer(sid, pid):
+    r = racine(sid) or sid
+    with contextlib.suppress(OSError): os.remove(f"{OUVERTES}/{r}.{pid}")
+    with seul() as etat: entretenir(etat, r)
+    return 0
+
+
+def entretenir(etat, sid):
+    """conversation locale : l'envoyer si elle a changé, garder ou rendre sa réservation"""
+    connue = etat.conversations.get(sid)
+    travaille = occupee(sid)
+    utile = travaille or sid in ouvertes()
+    if racine(sid) and (not connue or connue["signature"] != signature(contenu(sid))):
+        if not (travaille and connue and time.time() - connue["envoi"] < ENVOI_EN_COURS):
+            ok, qui = reserver(etat, sid)
+            if not ok: return log("modifiee ici alors qu'elle est reservee par", qui["service"], ":", sid)
+            try: envoyer(etat, sid, connue["version"] if connue else None)
+            except DejaChange:                   # une autre version est arrivée sur S3
+                if recevoir(etat, sid) == "a-envoyer": envoyer(etat, sid, etat.conversations[sid]["version"])
+    if sid in etat.verrous:
+        if not utile: liberer(etat, sid)
+        elif not reserver(etat, sid)[0]: log("reservation perdue :", sid)
+
+
+def tour():
+    distantes, supprimees = lister("conversations"), lister("supprimees")
+    with seul() as etat:
+        mienne = set(etat.verrous)
+    locales = {i for i, in base("select id from session_v2 where parent_id is null")}
+
+    def chacune(ids, action):
+        for sid in sorted(ids, reverse=True):    # une par une, pour laisser passer une ouverture entre deux
+            try:
+                with seul() as etat: action(etat, sid)
+            except (ErreurS3, DejaChange, RuntimeError, OSError, sqlite3.Error, ValueError, subprocess.TimeoutExpired) as e:
+                log("echec, nouvel essai au prochain tour :", sid, type(e).__name__, e)
+
+    def synchroniser(etat, sid):
+        connue = etat.conversations.get(sid, {})
+        if sid in supprimees and sid not in distantes and connue:
+            if sid not in ouvertes() and connue["signature"] == signature(contenu(sid)):
+                etat.conversations.pop(sid); opencode("session", "delete", sid); log("supprimee ailleurs, retiree ici :", sid)
+            return
+        if sid in distantes and distantes[sid] != connue.get("version") and sid not in etat.verrous and sid not in ouvertes():
+            if recevoir(etat, sid) != "a-envoyer": return
+        entretenir(etat, sid)
+
+    def nouvelle(etat, sid):
+        if racine(sid): return
+        if sid not in etat.conversations: recevoir(etat, sid); return
+        # elle était ici et n'y est plus : supprimée dans OpenCode par la personne
+        if not reserver(etat, sid)[0]: return
+        copier(f"conversations/{sid}.json.gz", f"supprimees/{sid}.json.gz")
+        s3("DELETE", f"conversations/{sid}.json.gz")
+        etat.conversations.pop(sid); liberer(etat, sid); log("supprimee ici, retiree de S3 :", sid)
+
+    chacune(locales, synchroniser)
+    chacune(set(distantes) - locales, nouvelle)
+    chacune(mienne - locales - set(distantes), lambda etat, sid: liberer(etat, sid))
+
+
+def boucle():
+    verrou = open(f"{DOSSIER}/.boucle", "w")
+    try: fcntl.flock(verrou, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError: return print("oc-conversations tourne déjà")
+    log("demarrage sur", MOI)
+    while True:
+        try: tour()
+        except Exception as e: log("echec, nouvel essai au prochain tour :", type(e).__name__, e)
+        time.sleep(PAUSE)
+
+
+def commande_etat():
+    titres = dict(base("select id, title from session_v2"))
+    rien = True
+    for sid in lister("verrous"):
+        r = lire(f"verrous/{sid}.json")
+        qui = json.loads(r[0]) if r else {}
+        if qui.get("service") and r[2] < EXPIRATION:
+            rien = False
+            print(f"{titres.get(sid, sid)} : {qui['service']}{' (ce service)' if qui['service'] == MOI else ''}")
+    if rien: print("Aucune conversation n'est ouverte en ce moment.")
+    return 0
+
+
+def main():
+    a = sys.argv[1:]
+    for d in (DOSSIER, f"{DOSSIER}/conflits", OUVERTES): os.makedirs(d, exist_ok=True)
+    pid = a[a.index("--pid") + 1] if "--pid" in a[:-1] else None
+    if a[:1] == ["--boucle"]: return boucle()
+    if a[:1] == ["reserver"] and len(a) > 1: return commande_reserver(a[1], pid)
+    if a[:1] == ["liberer"] and len(a) > 1 and pid: return commande_liberer(a[1], pid)
+    if a[:1] == ["etat"]:
+        try: return commande_etat()
+        except ErreurS3 as e: sys.exit(f"Stockage S3 injoignable : {e}")
+    print(__doc__)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+CONVEOF
+chmod +x "$OC_WORK/oc-conversations"
+
+# Extension OpenCode qui reserve la conversation affichee (tui.js) et refuse un
+# message si elle est ouverte ailleurs (server.js). Installee par opencode-contexte.sh.
+mkdir -p "$OC_WORK/reservation"
+cat > "$OC_WORK/reservation/server.js" <<'JSEOF'
+// Dernier contrôle, juste avant l'envoi d'un message : refuse si la conversation
+// est réservée par un autre service (utile aussi pour « opencode run »).
+import { spawn } from "node:child_process"
+
+const reserver = (id) =>
+  new Promise((fini) => {
+    const p = spawn("oc-conversations", ["reserver", id], { stdio: ["ignore", "pipe", "ignore"] })
+    let texte = ""
+    p.stdout.on("data", (d) => (texte += d))
+    p.on("error", () => fini({ code: 0, texte }))
+    p.on("close", (code) => fini({ code, texte: texte.trim() }))
+  })
+
+export default {
+  id: "reservation-conversations",
+  setup: async (ctx) => {
+    await ctx.session.hook("prompt", async (e) => {
+      const { code, texte } = await reserver(e.sessionID)
+      if (code === 1) throw new Error(texte)
+    })
+  },
+}
+JSEOF
+cat > "$OC_WORK/reservation/tui.js" <<'JSEOF'
+// Suit la conversation affichée à l'écran : la réserve quand elle s'ouvre, la rend
+// quand elle se ferme, et revient à l'accueil si un autre service l'a déjà ouverte.
+import { spawn } from "node:child_process"
+
+const lancer = (...args) =>
+  new Promise((fini) => {
+    const p = spawn("oc-conversations", [...args, "--pid", String(process.pid)], { stdio: ["ignore", "pipe", "ignore"] })
+    let texte = ""
+    p.stdout.on("data", (d) => (texte += d))
+    p.on("error", () => fini({ code: 0, texte }))
+    p.on("close", (code) => fini({ code, texte: texte.trim() }))
+  })
+
+const pause = (ms) => new Promise((r) => setTimeout(r, ms))
+
+export default {
+  id: "reservation-conversations.tui",
+  setup: (ctx) => {
+    let affichee
+    let occupe = false
+    const actuelle = () => {
+      const page = ctx.ui.router.current()
+      return page.type === "session" ? ctx.data.session.root(page.sessionID) : undefined
+    }
+    const verifier = async () => {
+      const id = actuelle()
+      if (occupe || id === affichee) return
+      occupe = true
+      try {
+        if (affichee) lancer("liberer", affichee)
+        affichee = id
+        if (!id) return
+        const { code, texte } = await lancer("reserver", id)
+        if (code === 1) {
+          affichee = undefined
+          if (actuelle() === id) {
+            ctx.ui.tabs.close(id)
+            ctx.ui.router.navigate({ type: "home" })
+          }
+          ctx.ui.dialog.alert({ title: "Conversation ouverte ailleurs", message: texte })
+        } else if (code === 3) {
+          // elle vient d'être remplacée par la version de l'autre service : on la réaffiche
+          ctx.ui.router.navigate({ type: "home" })
+          await pause(500)
+          ctx.data.session.invalidate(id)
+          ctx.data.session.message.invalidate(id)
+          // OpenCode peut traiter le remplacement avec un peu de retard et revenir à l'accueil : on insiste
+          for (let essai = 0; essai < 6; essai++) {
+            if (ctx.ui.router.current().type === "home") ctx.ui.router.navigate({ type: "session", sessionID: id })
+            await pause(500)
+          }
+          ctx.ui.toast.show({ variant: "info", message: "Conversation mise à jour depuis un autre service." })
+        } else if (code === 4) ctx.ui.toast.show({ variant: "warning", message: texte, duration: 8000 })
+      } finally {
+        occupe = false
+      }
+    }
+    const minuterie = setInterval(verifier, 400)
+    return () => {
+      clearInterval(minuterie)
+      if (affichee) spawn("oc-conversations", ["liberer", affichee, "--pid", String(process.pid)], { stdio: "ignore", detached: true }).unref()
+    }
+  },
+}
+JSEOF
 
 # --- oc-recherche : chercher dans TOUTES les conversations OpenCode ----------
 # (OpenCode ne montre que celles du dossier courant). Usage : oc-recherche mot1 mot2
@@ -358,7 +902,18 @@ def arreter(message):
 
 def rouvrir(sid, dossier):
     """ouvre la conversation dans OpenCode ; si son dossier a disparu, OpenCode
-    refuserait qu'on y écrive : on la rattache donc d'abord à un dossier existant"""
+    refuserait qu'on y écrive : on la rattache donc d'abord à un dossier existant.
+    Si elle est déjà ouverte sur un autre service, l'explique et rend la main."""
+    try:
+        r = subprocess.run(["oc-conversations", "reserver", sid, "--pid", str(os.getpid())], stdout=subprocess.PIPE, text=True)
+        if r.stdout.strip(): print(r.stdout.strip())
+        if r.returncode == 1: return
+        if r.returncode == 3: print("Conversation mise à jour depuis un autre service.")
+    except OSError:
+        pass                                        # oc-conversations absent : pas de réservation possible
+    db = sqlite3.connect(f"file:{BASE}?mode=ro", uri=True)
+    dossier = (db.execute("select directory from session_v2 where id = ?", (sid,)).fetchone() or [dossier])[0]
+    db.close()
     if not os.path.isdir(dossier):
         travail = os.path.expanduser("~/work")
         nouveau = travail if os.path.isdir(travail) else os.path.expanduser("~")
@@ -413,6 +968,7 @@ def chercher(a):
             sys.exit(f"Aucune conversation n'a l'identifiant {a.rouvrir}.")
         db.close()
         rouvrir(a.rouvrir, ligne[0] or "?")
+        sys.exit(1)
     mots = [simplifier(m) for m in a.mots]
 
     sessions = {}
@@ -427,7 +983,14 @@ def chercher(a):
             t = json.loads(data).get("text") or ""
             if t:
                 sessions[sid]["textes"].append((simplifier(t), t))
-    # réponses (leur texte est découpé en morceaux)
+    # réponses d'une conversation reçue d'un autre service (leur texte est dans le message)
+    for sid, data in db.execute("select session_id, data from session_message where type='assistant'"):
+        if sid in sessions:
+            for partie in json.loads(data).get("content") or []:
+                for t in textes_de_la_partie(partie.get("type"), partie, a.outils):
+                    if t:
+                        sessions[sid]["textes"].append((simplifier(t), t))
+    # réponses écrites dans ce service (leur texte est découpé en morceaux)
     for sid, type_, data in db.execute("select session_id, type, data from session_part"):
         if sid in sessions:
             for t in textes_de_la_partie(type_, json.loads(data), a.outils):
@@ -474,6 +1037,7 @@ def chercher(a):
         if choix.isdecimal() and 1 <= int(choix) <= len(trouves):
             s = trouves[int(choix) - 1]
             rouvrir(s["id"], s["dossier"])
+            continue                                # ouverte ailleurs : on peut en choisir une autre
         print(f"« {choix} » n'est pas dans la liste : tape un numéro entre 1 et {len(trouves)}.")
 
 
@@ -481,10 +1045,12 @@ if __name__ == "__main__":
     main()
 PYEOF
 chmod +x "$OC_WORK/oc-recherche"
-sudo ln -sf "$OC_WORK/oc-recherche" /usr/local/bin/oc-recherche 2>/dev/null || \
-  ln -sf "$OC_WORK/oc-recherche" /usr/local/bin/oc-recherche 2>/dev/null || \
-  echo "$(date '+%Y-%m-%d %H:%M') ERREUR : raccourci /usr/local/bin/oc-recherche non cree ; lancer $OC_WORK/oc-recherche" \
-    | tee -a "$OC_WORK/sauvegarde.log"
+for commande in oc-recherche oc-conversations; do
+  sudo ln -sf "$OC_WORK/$commande" "/usr/local/bin/$commande" 2>/dev/null || \
+    ln -sf "$OC_WORK/$commande" "/usr/local/bin/$commande" 2>/dev/null || \
+    echo "$(date '+%Y-%m-%d %H:%M') ERREUR : raccourci /usr/local/bin/$commande non cree ; lancer $OC_WORK/$commande" \
+      | tee -a "$OC_WORK/sauvegarde.log"
+done
 
 # --- opencode-contexte : vraie taille de contexte des modeles SSP Cloud -------
 # SSP Cloud ecrit ~/.config/opencode/opencode.jsonc au demarrage, avec des
@@ -501,6 +1067,9 @@ cat > "$OC_WORK/opencode-contexte.sh" <<'CTXEOF'
 #!/bin/bash
 CFG="${OPENCODE_CFG:-/home/onyxia/.config/opencode/opencode.jsonc}"
 for _ in $(seq 1 120); do [ -s "$CFG" ] && break; sleep 5; done
+# extension qui reserve chaque conversation a un seul service
+mkdir -p "$(dirname "$CFG")/plugins"
+ln -sfn /home/onyxia/work/opencode/reservation "$(dirname "$CFG")/plugins/reservation"
 [ -s "$CFG" ] || { echo "opencode-contexte : $CFG introuvable, rien a faire"; exit 0; }
 [ -e "$CFG.avant-contexte" ] || cp "$CFG" "$CFG.avant-contexte"
 python3 - "$CFG" <<'PY'

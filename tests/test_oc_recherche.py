@@ -548,6 +548,41 @@ class DeuxServices:
             self.assertTrue(t.voir(f"ajout {delai}"), t.ecran()); time.sleep(5); self.assertIn(f"ajout {delai}", t.ecran())
             t.fermer(); self.libres()
 
+    def choisir(self, t, titre, avant_entree=lambda: None):
+        """dans un OpenCode déjà ouvert : cherche la conversation dans la liste, puis l'ouvre"""
+        t.taper("/sessions"); time.sleep(0.8); t.tmux("send-keys", "-l", titre); time.sleep(0.8)
+        avant_entree(); t.tmux("send-keys", "Enter")
+
+    def test_F17_ouvrir_pendant_une_mise_a_jour(self):
+        # mettre à jour, c'est supprimer puis remettre : b le fait au moment même où on choisit la conversation, alors
+        # qu'une autre est affichée. On ralentit ces deux étapes (sur b seulement) pour tomber juste à chaque fois.
+        lent = f"{self.b.disque}/tmp/bin/opencode"
+        with open(lent, "w") as f:
+            f.write('#!/bin/sh\ncase "$2" in delete|import) touch "/tmp/etape-$2"; sleep 1.5;; esac\nexec /usr/local/bin/opencode "$@"\n')
+        os.chmod(lent, 0o755)
+        t = self.ouvrir(self.b, self.deux)
+        for etape in ("delete", "import"):
+            marque = f"{self.b.disque}/tmp/etape-{etape}"
+            def ajouter():
+                if os.path.exists(marque): os.remove(marque)
+                self.assertIn("factice", self.a.discuter(f"ajout {etape}", "--session", self.un).stdout)
+                self.assertTrue(attendre(lambda: os.path.exists(marque)), self.journaux())
+            self.choisir(t, "Conv un", ajouter)
+            self.assertTrue(t.voir(f"ajout {etape}"), etape + t.ecran()); time.sleep(4)
+            self.assertIn(f"ajout {etape}", t.ecran()); self.assertIn("Conv deux", t.ecran().split("\n")[0])
+            self.assertTrue(self.reservee_par(self.un, self.b), self.journaux())
+            self.choisir(t, "Conv deux"); self.assertTrue(t.voir("premier message deux"), t.ecran()); self.assertTrue(
+                attendre(lambda: "Conv un" not in self.a("oc-conversations", "etat").stdout), self.journaux())
+
+    def test_F18_onglet_en_arriere_plan_garde_apres_une_mise_a_jour(self):
+        t = self.ouvrir(self.b, self.un); self.choisir(t, "Conv deux"); self.assertTrue(t.voir("premier message deux"), t.ecran())
+        self.assertTrue(self.reservee_par(self.deux, self.b)); self.assertTrue(
+            attendre(lambda: "Conv un" not in self.a("oc-conversations", "etat").stdout), self.journaux())
+        self.assertIn("factice", self.a.discuter("ajout sur a", "--session", self.un).stdout)
+        self.assertTrue(attendre(lambda: self.textes(self.b, self.un)[-1:] == ["ajout sur a"], 40), self.journaux()); time.sleep(3)
+        self.assertRegex(t.ecran().split("\n")[0], "Conv un.*Conv deux"); self.assertIn("premier message deux", t.ecran())
+        self.choisir(t, "Conv un"); self.assertTrue(t.voir("ajout sur a"), t.ecran())
+
 
 class MemeProgramme(unittest.TestCase):
     def test_les_deux_scripts_contiennent_le_meme_oc_recherche(self):

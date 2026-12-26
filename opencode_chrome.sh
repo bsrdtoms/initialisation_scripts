@@ -821,9 +821,10 @@ export default {
 JSEOF
 cat > "$OC_WORK/reservation/tui.js" <<'JSEOF'
 // Suit la conversation affichée à l'écran : la réserve quand elle s'ouvre, la rend
-// quand elle se ferme, et revient à l'accueil si un autre service l'a déjà ouverte.
+// quand elle se ferme, et la referme si un autre service l'a déjà ouverte.
 import { spawn } from "node:child_process"
 import { existsSync, rmSync } from "node:fs"
+import { createEffect, createRoot } from "solid-js"
 
 const PROGRAMME = "/home/onyxia/work/opencode/oc-conversations"
 
@@ -842,46 +843,96 @@ export default {
   id: "reservation-conversations.tui",
   setup: (ctx) => {
     let affichee // conversation réservée pour cet écran
-    let vue = {} // dernière conversation vue à l'écran, et quand
     let occupe = false
-    // Une conversation peut être remplacée par sa version la plus récente, venue d'un autre service,
-    // au moment où on l'ouvre. OpenCode la croit alors supprimée et revient à l'accueil : on la
-    // réaffiche. « perdue » est celle à réafficher ; au lancement, celle demandée par --session.
-    const option = process.argv.findIndex((a) => a === "--session" || a === "-s")
-    let perdue = option > 0 ? process.argv[option + 1] : undefined
-    const accueil = () => ctx.ui.router.current().type === "home"
+    const racine = (id) => ctx.data.session.root(id)
     const actuelle = () => {
       const page = ctx.ui.router.current()
-      return page.type === "session" ? ctx.data.session.root(page.sessionID) : undefined
+      return page.type === "session" ? racine(page.sessionID) : undefined
     }
-    const oublier = ctx.data.on("session.deleted", (e) => {
-      if (e.data.sessionID === vue.id && Date.now() - vue.quand < 1000) perdue = vue.id
+
+    // Mettre une conversation à jour, c'est la supprimer puis la remettre aussitôt, dans sa version la plus
+    // récente. Si on l'ouvre à cet instant, OpenCode la croit supprimée : il ferme son onglet et montre autre
+    // chose (une autre conversation, ou l'accueil). « perdue » est alors la conversation à réafficher.
+    // Au lancement d'OpenCode, c'est celle demandée par --session.
+    const option = process.argv.findIndex((a) => a === "--session" || a === "-s")
+    let perdue = option > 0 ? process.argv[option + 1] : undefined
+    const supprimees = new Set() // conversations supprimées, et pas encore remises
+    const remises = new Set() // conversations remises depuis le dernier passage de « verifier »
+    let vue // conversation à l'écran
+    let quittee = {} // celle qui y était avant, et l'heure à laquelle elle a été quittée
+    let onglets = [] // onglets ouverts il y a un instant
+    const fermes = new Map() // onglets fermés par une suppression, et leur place
+
+    // appelé à chaque changement de page, même si elle ne reste affichée que quelques millisecondes
+    const finSuivi = createRoot((fin) => {
+      createEffect(() => {
+        const id = actuelle()
+        if (id === vue) return
+        if (vue) quittee = { id: vue, quand: Date.now() }
+        vue = id
+        if (supprimees.has(id)) perdue = id
+      })
+      return fin
     })
+    const finSuppressions = ctx.data.on("session.deleted", (e) => {
+      const id = e.data.sessionID
+      supprimees.add(id)
+      if (onglets.includes(id)) fermes.set(id, onglets.indexOf(id))
+      if (id === vue || (id === quittee.id && Date.now() - quittee.quand < 300)) perdue = id
+    })
+    const finRetours = ctx.data.on("session.created", (e) => {
+      const id = e.data.sessionID
+      if (!supprimees.delete(id)) return
+      remises.add(id)
+      if (fermes.has(id)) ctx.ui.tabs.open(id) // rouvert à la fin ; verifier le remet ensuite à sa place
+    })
+
     const reafficher = async (id) => {
-      ctx.ui.router.navigate({ type: "home" })
-      await pause(500)
+      if (actuelle() === racine(id)) {
+        ctx.ui.router.navigate({ type: "home" }) // la quitter un instant oblige OpenCode à la relire
+        await pause(500)
+      }
       ctx.data.session.invalidate(id)
       ctx.data.session.message.invalidate(id)
-      // OpenCode peut traiter le remplacement avec un peu de retard et revenir encore à l'accueil : on insiste
-      for (let essai = 0; essai < 6; essai++) {
-        if (accueil()) ctx.ui.router.navigate({ type: "session", sessionID: id })
+      // OpenCode peut apprendre la suppression avec un peu de retard, et refermer encore la conversation : on insiste
+      for (let essai = 0, stable = 0; essai < 8 && stable < 2; essai++) {
+        if (actuelle() === racine(id)) stable++
+        else {
+          stable = 0
+          ctx.ui.router.navigate({ type: "session", sessionID: id })
+        }
         await pause(500)
       }
     }
+
     const verifier = async () => {
+      onglets = ctx.ui.tabs.list().map((o) => o.sessionID)
+      for (const [id, place] of fermes)
+        if (onglets.includes(id) && !supprimees.has(id)) {
+          fermes.delete(id)
+          ctx.ui.tabs.move(id, place)
+        }
+      for (const id of remises) {
+        // OpenCode croit qu'elle vient d'être créée, donc qu'elle est vide : on l'oblige à relire ses messages
+        remises.delete(id)
+        ctx.data.session.message.invalidate(id)
+        if (ctx.ui.router.current().sessionID === id) ctx.data.session.message.sync(id).catch(() => {})
+      }
+      if (occupe) return
       const page = actuelle()
-      if (page) vue = { id: page, quand: Date.now() }
+      if (perdue && racine(perdue) === page) perdue = page // sous-conversation de celle qui est affichée
+      if (affichee && racine(affichee) === page) affichee = page
       // Un message vient d'être refusé par server.js. OpenCode n'affiche que « UnexpectedStatus: 500 » :
       // on refait donc la vérification ici, ce qui explique le refus et met la conversation à jour.
       const refus = `/tmp/oc-refus/${affichee}`
-      const refuse = !occupe && affichee !== undefined && existsSync(refus)
+      const refuse = affichee !== undefined && existsSync(refus)
       if (refuse) {
         rmSync(refus, { force: true })
         affichee = undefined
       }
       const renvoyer = refuse ? " Ton message n'a pas été envoyé : relis la conversation, puis renvoie-le." : ""
-      const id = page ?? perdue
-      if (occupe || (id === affichee && !perdue)) return
+      const id = perdue ?? page
+      if (id === affichee && !perdue) return
       occupe = true
       try {
         if (affichee && affichee !== id) lancer("liberer", affichee)
@@ -890,25 +941,22 @@ export default {
         const { code, texte } = await lancer("reserver", id)
         if (code === 1) {
           affichee = undefined
-          if (actuelle() === id) {
-            ctx.ui.tabs.close(id)
-            ctx.ui.router.navigate({ type: "home" })
-          }
+          if (actuelle() === racine(id) && !ctx.ui.tabs.close(id)) ctx.ui.router.navigate({ type: "home" })
           ctx.ui.dialog.alert({ title: "Conversation ouverte ailleurs", message: texte })
-        } else if (code === 3 || (code !== 5 && perdue === id && accueil())) {
+        } else if (code === 3 || (code !== 5 && perdue === id && actuelle() !== racine(id))) {
           await reafficher(id)
           const message = (texte || "Conversation mise à jour depuis un autre service.") + renvoyer
           ctx.ui.toast.show({ variant: "info", message, duration: 10000 })
         } else if (code === 4 || refuse) ctx.ui.toast.show({ variant: "warning", message: (texte + renvoyer).trim(), duration: 10000 })
       } finally {
-        perdue = undefined
+        if (perdue === id) perdue = undefined
         occupe = false
       }
     }
     const minuterie = setInterval(verifier, 100)
     return () => {
       clearInterval(minuterie)
-      oublier()
+      for (const fin of [finSuivi, finSuppressions, finRetours]) fin()
       if (affichee) spawn(PROGRAMME, ["liberer", affichee, "--pid", String(process.pid)], { stdio: "ignore", detached: true }).unref()
     }
   },

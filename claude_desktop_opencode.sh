@@ -393,8 +393,8 @@ def s3(methode, cle="", corps=b"", parametres={}, **entetes):
         if r.status in (409, 412): raise DejaChange()
         if r.status == 404 and b"NoSuchBucket" not in contenu: return None
         if r.status == 403:
-            raise ErreurS3("S3 refuse les clés de ce service. Elles expirent 7 jours après son lancement : ce que tu "
-                           "écris ici n'est alors plus sauvegardé, il faut lancer un nouveau service")
+            raise ErreurS3("S3 refuse la clé de ce service. Une clé est valable 7 jours au plus : ce que tu écris ici "
+                           "n'est alors plus sauvegardé, il faut lancer un nouveau service")
         panne = f"réponse {r.status} de S3 : {contenu[:300].decode(errors='replace')}"
     raise ErreurS3(panne)
 

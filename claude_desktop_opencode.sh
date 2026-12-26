@@ -465,6 +465,15 @@ def seul():
         finally: etat.garder()
 
 
+@contextlib.contextmanager
+def remplacement():
+    """Mettre une conversation à jour, c'est la supprimer puis la remettre. Pendant ce temps elle manque
+    dans la base : ce verrou dit à oc-recherche d'attendre avant de lire."""
+    with open(f"{DOSSIER}/.remplacement", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
 # --- conversations locales -----------------------------------------------------
 def base(requete, *parametres):
     if not os.path.exists(BASE): return []
@@ -638,14 +647,15 @@ def recevoir(etat, sid, remplacer=True):
         # à partir d'ici, ce qui est sur ce service peut être remplacé sans rien perdre
         etat.conversations[sid] = dict(version=None, signature=signature(ici), envoi=0); etat.garder()
         avant = emballer(sid)
-        opencode("session", "delete", sid)
-    try:
-        installer(paquet)
-        if not messages(contenu(sid)) >= messages(paquet["contenu"]): raise RuntimeError("import incomplet")
-    except Exception:                            # échec : on remet la conversation comme elle était
-        if racine(sid): opencode("session", "delete", sid)
-        if avant: installer(avant)
-        raise
+    with remplacement():
+        try:
+            if avant: opencode("session", "delete", sid)
+            installer(paquet)
+            if not messages(contenu(sid)) >= messages(paquet["contenu"]): raise RuntimeError("import incomplet")
+        except Exception:                        # échec : on remet la conversation comme elle était
+            if racine(sid): opencode("session", "delete", sid)
+            if avant: installer(avant)
+            raise
     etat.base = os.stat(BASE).st_ino
     etat.conversations[sid] = dict(version=version, signature=signature(contenu(sid)), envoi=0); etat.garder()
     log("recue", sid)
@@ -1018,7 +1028,7 @@ La recherche ignore majuscules et accents. À la fin, tape le numéro d'une
 conversation pour la rouvrir dans OpenCode, dans son dossier d'origine. Si ce
 dossier n'existe plus, la conversation est d'abord rattachée à ~/work.
 """
-import argparse, json, os, shlex, signal, sqlite3, subprocess, sys, unicodedata
+import argparse, fcntl, json, os, shlex, signal, sqlite3, subprocess, sys, time, unicodedata
 from datetime import datetime
 
 GRAS, JAUNE, GRIS, FIN = ("\033[1m", "\033[33m", "\033[90m", "\033[0m") if sys.stdout.isatty() else ("",) * 4
@@ -1026,6 +1036,7 @@ GRAS, JAUNE, GRIS, FIN = ("\033[1m", "\033[33m", "\033[90m", "\033[0m") if sys.s
 
 BASE = os.path.expanduser("~/.local/share/opencode/opencode.db")
 JOURNAL = "/home/onyxia/work/opencode/sauvegarde.log"
+REMPLACEMENT = "/home/onyxia/work/opencode/conversations/.remplacement"
 LIGATURES = str.maketrans({"œ": "oe", "æ": "ae"})
 
 
@@ -1164,9 +1175,28 @@ def main():
                 "Une mise à jour d'OpenCode a peut-être changé son organisation : il faut alors adapter oc-recherche.")
 
 
+def lire_base(chemin):
+    """ouvre la base en lecture seule (on ne touche jamais aux conversations), figée dans son état du moment.
+    Pour mettre une conversation à jour, oc-conversations la supprime puis la remet aussitôt : on attend
+    d'abord qu'il ait fini (30 secondes au plus), sinon elle manquerait."""
+    db = sqlite3.connect(f"file:{chemin}?mode=ro", uri=True)
+    try:
+        verrou = open(REMPLACEMENT)
+    except OSError:
+        return db                                   # aucune mise à jour n'a encore eu lieu
+    with verrou:
+        for essai in range(300):
+            try:
+                fcntl.flock(verrou, fcntl.LOCK_SH | fcntl.LOCK_NB); break
+            except OSError:
+                if essai == 10: print("Une conversation est en cours de mise à jour : un instant…", file=sys.stderr)
+                time.sleep(0.1)
+        db.execute("begin"); db.execute("select 1 from session_v2").fetchone()
+    return db
+
+
 def chercher(a):
-    # lecture seule : on ne touche jamais aux conversations
-    db = sqlite3.connect(f"file:{a.base}?mode=ro", uri=True)
+    db = lire_base(a.base)
     if a.rouvrir:
         ligne = db.execute("select directory from session_v2 where id = ?", (a.rouvrir,)).fetchone()
         if not ligne:

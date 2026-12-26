@@ -258,7 +258,7 @@ class Commun:
 
     def test_D1_numero_dossier_existant(self):
         t = Terminal(self.s, "oc-recherche oeuf"); self.addCleanup(t.fermer)
-        self.assertTrue(t.voir("Numéro de la conversation")); t.taper("1")
+        self.assertTrue(t.voir("Numéro de la conversation"), t.ecran()); t.taper("1")
         self.ecrire_et_verifier(t, "garde", GARDE)
 
     def test_D2_D5_entree_et_numero_inconnu(self):
@@ -270,7 +270,7 @@ class Commun:
 
     def test_D3_numero_dossier_disparu(self):
         t = Terminal(self.s, "oc-recherche elephant"); self.addCleanup(t.fermer)
-        self.assertTrue(t.voir("Numéro de la conversation")); t.taper("1")
+        self.assertTrue(t.voir("Numéro de la conversation"), t.ecran()); t.taper("1")
         self.ecrire_et_verifier(t, "perdu", f"{MAISON}/work")
 
     def test_D4_commande_rouvrir_copiee_telle_quelle(self):
@@ -381,7 +381,7 @@ class DeuxServices:
         attendu = ["premier message un"]
         for tour, s in enumerate((self.a, self.b, self.a)):
             t = Terminal(s, "oc-recherche premier un"); self.addCleanup(t.fermer)
-            self.assertTrue(t.voir("Numéro de la conversation")); t.taper("1")
+            self.assertTrue(t.voir("Numéro de la conversation"), f"passage {tour}" + t.ecran()); t.taper("1")
             self.assertTrue(t.voir("m faux"), t.ecran())
             self.assertTrue(self.reservee_par(self.un, s), f"passage {tour}" + t.ecran() + s.journal("conversations/journal.log") + str(s.ids())); time.sleep(1.5)
             self.assertEqual(self.textes(s, self.un), attendu, "les messages de l'autre service doivent être là")
@@ -553,21 +553,25 @@ class DeuxServices:
         t.taper("/sessions"); time.sleep(0.8); t.tmux("send-keys", "-l", titre); time.sleep(0.8)
         avant_entree(); t.tmux("send-keys", "Enter")
 
-    def test_F17_ouvrir_pendant_une_mise_a_jour(self):
-        # mettre à jour, c'est supprimer puis remettre : b le fait au moment même où on choisit la conversation, alors
-        # qu'une autre est affichée. On ralentit ces deux étapes (sur b seulement) pour tomber juste à chaque fois.
+    def ralentir(self):
+        """mettre une conversation à jour, c'est la supprimer puis la remettre : on ralentit ces deux étapes, sur b seulement"""
         lent = f"{self.b.disque}/tmp/bin/opencode"
         with open(lent, "w") as f:
             f.write('#!/bin/sh\ncase "$2" in delete|import) touch "/tmp/etape-$2"; sleep 1.5;; esac\nexec /usr/local/bin/opencode "$@"\n')
         os.chmod(lent, 0o755)
-        t = self.ouvrir(self.b, self.deux)
+
+    def ajouter_sur_a(self, etape):
+        """ajoute un message sur a, puis attend que b en soit à cette étape de la mise à jour"""
+        marque = f"{self.b.disque}/tmp/etape-{etape}"
+        if os.path.exists(marque): os.remove(marque)
+        self.assertIn("factice", self.a.discuter(f"ajout {etape}", "--session", self.un).stdout)
+        self.assertTrue(attendre(lambda: os.path.exists(marque)), self.journaux())
+
+    def test_F17_ouvrir_pendant_une_mise_a_jour(self):
+        # b met la conversation à jour au moment même où on la choisit, alors qu'une autre est affichée
+        self.ralentir(); t = self.ouvrir(self.b, self.deux)
         for etape in ("delete", "import"):
-            marque = f"{self.b.disque}/tmp/etape-{etape}"
-            def ajouter():
-                if os.path.exists(marque): os.remove(marque)
-                self.assertIn("factice", self.a.discuter(f"ajout {etape}", "--session", self.un).stdout)
-                self.assertTrue(attendre(lambda: os.path.exists(marque)), self.journaux())
-            self.choisir(t, "Conv un", ajouter)
+            self.choisir(t, "Conv un", lambda: self.ajouter_sur_a(etape))
             self.assertTrue(t.voir(f"ajout {etape}"), etape + t.ecran()); time.sleep(4)
             self.assertIn(f"ajout {etape}", t.ecran()); self.assertIn("Conv deux", t.ecran().split("\n")[0])
             self.assertTrue(self.reservee_par(self.un, self.b), self.journaux())
@@ -582,6 +586,13 @@ class DeuxServices:
         self.assertTrue(attendre(lambda: self.textes(self.b, self.un)[-1:] == ["ajout sur a"], 40), self.journaux()); time.sleep(3)
         self.assertRegex(t.ecran().split("\n")[0], "Conv un.*Conv deux"); self.assertIn("premier message deux", t.ecran())
         self.choisir(t, "Conv un"); self.assertTrue(t.voir("ajout sur a"), t.ecran())
+
+    def test_F19_chercher_pendant_une_mise_a_jour(self):
+        self.ralentir()
+        for etape in ("delete", "import"):
+            self.ajouter_sur_a(etape); self.assertIn("Conv un", self.b.oc("ajout", etape).stdout)
+        self.ajouter_sur_a("import"); t = Terminal(self.b, f"oc-recherche --rouvrir {self.un}"); self.addCleanup(t.fermer)
+        self.assertTrue(t.voir("ajout delete"), t.ecran())
 
 
 class MemeProgramme(unittest.TestCase):

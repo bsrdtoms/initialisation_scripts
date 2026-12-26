@@ -298,58 +298,157 @@ Options :
   -n N        nombre maximum de conversations affichées (défaut 20)
   --outils    cherche aussi dans les commandes et résultats des outils
   --base F    autre fichier de base (défaut ~/.local/share/opencode/opencode.db)
+  --rouvrir ID  rouvre directement la conversation qui a cet identifiant
 
 La recherche ignore majuscules et accents. À la fin, tape le numéro d'une
-conversation pour la rouvrir dans OpenCode, dans son dossier d'origine.
+conversation pour la rouvrir dans OpenCode, dans son dossier d'origine. Si ce
+dossier n'existe plus, la conversation est d'abord rattachée à ~/work.
 """
-import argparse, json, os, shlex, signal, sqlite3, sys, unicodedata
+import argparse, json, os, shlex, signal, sqlite3, subprocess, sys, unicodedata
 from datetime import datetime
 
 GRAS, JAUNE, GRIS, FIN = ("\033[1m", "\033[33m", "\033[90m", "\033[0m") if sys.stdout.isatty() else ("",) * 4
 
 
+BASE = os.path.expanduser("~/.local/share/opencode/opencode.db")
+JOURNAL = "/home/onyxia/work/opencode/sauvegarde.log"
+LIGATURES = str.maketrans({"œ": "oe", "æ": "ae"})
+
+
 def simplifier(texte):
-    """minuscules, sans accents : 'Éléphant' -> 'elephant' (même longueur)"""
-    t = unicodedata.normalize("NFD", texte.lower())
+    """minuscules, sans accents ni ligatures : 'Éléphant' -> 'elephant', 'œuf' -> 'oeuf'"""
+    t = unicodedata.normalize("NFD", texte.lower()).translate(LIGATURES)
     return "".join(c for c in t if unicodedata.category(c) != "Mn")
 
 
 def extrait(texte, mot, largeur=70):
     """un bout du texte autour du premier mot trouvé, mot surligné"""
-    simple = simplifier(texte)
-    # simplifier() peut changer la longueur avec certains caractères : on se cale sur le texte simplifié
-    i = simple.find(mot)
-    base = simple if len(simple) != len(texte) else texte
-    debut, fin = max(0, i - largeur), min(len(base), i + len(mot) + largeur)
-    morceau = base[debut:i] + JAUNE + base[i:i + len(mot)] + FIN + base[i + len(mot):fin]
-    morceau = " ".join(morceau.split())
-    return ("…" if debut else "") + morceau + ("…" if fin < len(base) else "")
+    # simplifier() peut changer la longueur (œ -> oe) : pour chaque lettre du
+    # texte simplifié, on retient la position de la lettre d'origine
+    positions = [i for i, c in enumerate(texte) for _ in simplifier(c)]
+    i = simplifier(texte).find(mot)
+    if i < 0 or i + len(mot) > len(positions):
+        return " ".join(texte[:2 * largeur].split())
+    a, b = positions[i], positions[i + len(mot) - 1] + 1
+    debut, fin = max(0, a - largeur), min(len(texte), b + largeur)
+    morceau = " ".join((texte[debut:a] + JAUNE + texte[a:b] + FIN + texte[b:fin]).split())
+    return ("…" if debut else "") + morceau + ("…" if fin < len(texte) else "")
+
+
+def choisir_extraits(textes, mots):
+    """un extrait par mot cherché si possible, et au moins deux extraits s'il y a de quoi"""
+    choisis, vus = [], set()
+    for m in mots:
+        if any(m in simplifier(e) for e in choisis):
+            continue                                # déjà visible dans un extrait précédent
+        for n, (simple, original) in enumerate(textes):
+            if m in simple and n not in vus:
+                vus.add(n); choisis.append(extrait(original, m)); break
+        else:                                       # seul texte possible déjà pris : autre passage
+            n = next((n for n, (simple, _) in enumerate(textes) if m in simple), None)
+            if n is not None:
+                choisis.append(extrait(textes[n][1], m))
+    for n, (simple, original) in enumerate(textes):
+        if len(choisis) >= 2: break
+        m = next((m for m in mots if m in simple), None)
+        if m and n not in vus:
+            vus.add(n); choisis.append(extrait(original, m))
+    return choisis
+
+
+def valeurs(objet):
+    """tous les textes contenus dans un objet JSON, tels quels (sans \\" ni \\n ajoutés)"""
+    if isinstance(objet, dict):
+        objet = list(objet.values())
+    if isinstance(objet, list):
+        return [v for o in objet for v in valeurs(o)]
+    return [] if objet is None else [str(objet)]
 
 
 def textes_de_la_partie(type_, data, avec_outils):
     if type_ in ("text", "reasoning"):
         return [data.get("text") or ""]
     if avec_outils and type_ == "tool":
-        return [json.dumps(data.get("state", data), ensure_ascii=False)]
+        return ["\n".join(valeurs(data.get("state", data)))]
     return []
+
+
+def nombre_positif(texte):
+    if not texte.isdecimal() or int(texte) < 1:
+        raise argparse.ArgumentTypeError("il faut un nombre entier supérieur ou égal à 1")
+    return int(texte)
+
+
+def restauration_en_cours():
+    """vrai tant que les conversations sont en train d'être récupérées depuis S3"""
+    return subprocess.run(["pgrep", "-f", r"^(/bin/)?bash [^ ]*opencode-backup\.sh --init"],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+
+def arreter(message):
+    if restauration_en_cours():
+        message = ("Les conversations sont en cours de récupération depuis S3 : "
+                   f"réessaie dans un instant.\nPour suivre : tail {JOURNAL}")
+    sys.exit(message)
+
+
+def rouvrir(sid, dossier):
+    """ouvre la conversation dans OpenCode ; si son dossier a disparu, OpenCode
+    refuserait qu'on y écrive : on la rattache donc d'abord à un dossier existant"""
+    if not os.path.isdir(dossier):
+        travail = os.path.expanduser("~/work")
+        nouveau = travail if os.path.isdir(travail) else os.path.expanduser("~")
+        print(f"Le dossier {dossier} n'existe plus : la conversation est rattachée à {nouveau}.")
+        try:
+            # même opération que l'écran « Choose directory » d'OpenCode
+            r = subprocess.run(["opencode", "api", "session.move", "--param", f"sessionID={sid}",
+                                "--data", json.dumps({"directory": nouveau})],
+                               cwd=nouveau, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+            erreur = (r.stderr or r.stdout).strip() if r.returncode else ""
+            if r.returncode and not erreur: erreur = f"code {r.returncode}"
+        except (OSError, subprocess.TimeoutExpired) as e:
+            erreur = str(e)
+        if erreur:
+            print(f"Le rattachement a échoué ({erreur}).\nDans OpenCode, choisis un autre dossier avec « Choose directory ».")
+        dossier = nouveau
+    os.chdir(dossier)
+    sys.stdout.flush()
+    try:
+        os.execvp("opencode", ["opencode", "--session", sid])
+    except OSError as e:
+        sys.exit(f"Impossible de lancer opencode : {e}")
 
 
 def main():
     signal.signal(signal.SIGPIPE, signal.SIG_DFL)   # pas d'erreur avec | head
     p = argparse.ArgumentParser(add_help=False)
     p.add_argument("mots", nargs="*")
-    p.add_argument("-n", type=int, default=20)
+    p.add_argument("-n", type=nombre_positif, default=20)
     p.add_argument("--outils", action="store_true")
-    p.add_argument("--base", default=os.path.expanduser("~/.local/share/opencode/opencode.db"))
+    p.add_argument("--base", default=BASE)
+    p.add_argument("--rouvrir", metavar="ID")
     p.add_argument("-h", "--help", action="store_true")
     a = p.parse_args()
     if a.help:
         print(__doc__); return
     if not os.path.exists(a.base):
-        sys.exit(f"Base introuvable : {a.base}")
+        arreter(f"Base introuvable : {a.base}\nElle est créée au premier lancement d'OpenCode.")
+    try:
+        chercher(a)
+    except (sqlite3.Error, ValueError, AttributeError) as e:
+        arreter(f"Impossible de lire la base d'OpenCode ({e}).\n"
+                "Une mise à jour d'OpenCode a peut-être changé son organisation : il faut alors adapter oc-recherche.")
 
+
+def chercher(a):
     # lecture seule : on ne touche jamais aux conversations
     db = sqlite3.connect(f"file:{a.base}?mode=ro", uri=True)
+    if a.rouvrir:
+        ligne = db.execute("select directory from session_v2 where id = ?", (a.rouvrir,)).fetchone()
+        if not ligne:
+            sys.exit(f"Aucune conversation n'a l'identifiant {a.rouvrir}.")
+        db.close()
+        rouvrir(a.rouvrir, ligne[0] or "?")
     mots = [simplifier(m) for m in a.mots]
 
     sessions = {}
@@ -392,27 +491,26 @@ def main():
         print(f"{GRAS}[{i}] {s['titre']}{FIN}  {GRIS}{date}" + (f"  ({', '.join(notes)})" if notes else "") + FIN)
         print(f"    dossier : {s['dossier']}")
         if mots:
-            montres = 0
-            for simple, original in s["textes"][1:]:
-                m = next((m for m in mots if m in simple), None)
-                if m:
-                    print(f"    · {extrait(original, m)}")
-                    montres += 1
-                    if montres == 2: break
-        print(f"    {GRIS}rouvrir : cd {shlex.quote(s['dossier'])} && opencode --session {s['id']}{FIN}\n")
+            for e in choisir_extraits(s["textes"][1:], mots):
+                print(f"    · {e}")
+        if os.path.isdir(s["dossier"]):
+            commande = f"cd {shlex.quote(s['dossier'])} && opencode --session {s['id']}"
+        else:
+            commande = f"oc-recherche --rouvrir {s['id']}"
+        print(f"    {GRIS}rouvrir : {commande}{FIN}\n")
 
-    if sys.stdin.isatty() and sys.stdout.isatty():
+    db.close()
+    while sys.stdin.isatty() and sys.stdout.isatty():
         try:
             choix = input("Numéro de la conversation à rouvrir (Entrée pour quitter) : ").strip()
         except (EOFError, KeyboardInterrupt):
             print(); return
-        if choix.isdigit() and 1 <= int(choix) <= len(trouves):
+        if not choix:
+            return
+        if choix.isdecimal() and 1 <= int(choix) <= len(trouves):
             s = trouves[int(choix) - 1]
-            dossier = s["dossier"] if os.path.isdir(s["dossier"]) else os.path.expanduser("~")
-            if dossier != s["dossier"]:
-                print(f"Le dossier {s['dossier']} n'existe plus : ouverture depuis {dossier}.")
-            os.chdir(dossier)
-            os.execvp("opencode", ["opencode", "--session", s["id"]])
+            rouvrir(s["id"], s["dossier"])
+        print(f"« {choix} » n'est pas dans la liste : tape un numéro entre 1 et {len(trouves)}.")
 
 
 if __name__ == "__main__":
@@ -420,7 +518,9 @@ if __name__ == "__main__":
 PYEOF
 chmod +x "$OC_WORK/oc-recherche"
 sudo ln -sf "$OC_WORK/oc-recherche" /usr/local/bin/oc-recherche 2>/dev/null || \
-  ln -sf "$OC_WORK/oc-recherche" /usr/local/bin/oc-recherche 2>/dev/null || true
+  ln -sf "$OC_WORK/oc-recherche" /usr/local/bin/oc-recherche 2>/dev/null || \
+  echo "$(date '+%Y-%m-%d %H:%M') ERREUR : raccourci /usr/local/bin/oc-recherche non cree ; lancer $OC_WORK/oc-recherche" \
+    | tee -a "$OC_WORK/sauvegarde.log"
 
 # --- opencode-contexte : vraie taille de contexte des modeles SSP Cloud -------
 # SSP Cloud ecrit ~/.config/opencode/opencode.jsonc au demarrage, avec des

@@ -17,7 +17,7 @@ temps, comme sur SSP Cloud. Seuls sont remplacés : le modèle de langage (un pe
 serveur qui répond toujours la même chose) et l'installation du bureau graphique,
 qui n'est pas lancée.
 """
-import http.server, json, os, re, shutil, sqlite3, subprocess, sys, threading, time, unittest
+import gzip, http.server, json, os, re, shutil, sqlite3, subprocess, sys, threading, time, unittest
 
 DEPOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS = os.environ.get("SCRIPTS", "claude_desktop_opencode.sh opencode_chrome.sh").split()
@@ -246,7 +246,7 @@ class Commun:
         """la conversation est ouverte : on écrit dedans et le modèle doit répondre"""
         phrase = f"suite de {nom}"
         self.assertTrue(t.voir("Voici la réponse factice."), t.ecran())
-        time.sleep(1.5)
+        self.assertTrue(t.voir("m faux"), t.ecran()); time.sleep(1.5)      # avant, OpenCode choisirait un autre modèle
         self.assertNotIn("Session location unavailable", t.ecran())
         t.taper(phrase)
         recu = attendre(lambda: self.s.lire(
@@ -324,8 +324,9 @@ class DeuxServices:
         for s in (self.a, self.b):
             self.addCleanup(s.eteindre)
             self.assertTrue(attendre(lambda: "demarrage" in s.journal("conversations/journal.log")), s.journal())
-        self.assertIn("factice", self.a.discuter("premier message un", "--title", "Conv un").stdout)
-        self.assertIn("factice", self.b.discuter("premier message deux", "--title", "Conv deux").stdout)
+        for s, numero in ((self.a, "un"), (self.b, "deux")):
+            r = s.discuter(f"premier message {numero}", "--title", f"Conv {numero}")
+            self.assertIn("factice", r.stdout, r.stderr + s.journal("conversations/journal.log"))
         for s in (self.a, self.b):
             self.assertTrue(attendre(lambda: len(s.ids()) == 2, 40), s.journal("conversations/journal.log"))
         self.un, self.deux = self.a.ids()["Conv un"], self.a.ids()["Conv deux"]
@@ -336,6 +337,7 @@ class DeuxServices:
 
     def ouvrir(self, service, sid):
         t = Terminal(service, f"cd {GARDE} && opencode --session {sid}"); self.addCleanup(t.fermer)
+        t.voir("m faux")                         # modèle chargé : avant, OpenCode en choisirait un autre
         return t
 
     def reservee_par(self, sid, service):
@@ -390,6 +392,7 @@ class DeuxServices:
 
     def test_F9_ouvrir_directement_une_copie_perimee(self):
         # ce service ne se synchronise qu'au démarrage : sa copie est donc périmée au moment de l'ouvrir
+        self.assertIn("envoyee", self.a("bash", f"{OC}/opencode-backup.sh").stdout)
         c = Service(self.script, "vscode-c", {"OC_PAUSE": "600"}); self.addCleanup(c.eteindre)
         self.assertTrue(attendre(lambda: len(c.ids()) == 2, 40)); time.sleep(3)
         self.assertIn("factice", self.a.discuter("ajout sur a", "--session", self.un).stdout)
@@ -435,12 +438,115 @@ class DeuxServices:
             self.assertEqual(r.returncode, 4); self.assertIn("injoignable", r.stdout)
             s("oc-conversations", "liberer", self.un, "--pid", "1")
         self.s3.demarrer()
-        def d_accord():
-            x, y = self.textes(self.a, self.un), self.textes(self.b, self.un)
-            return len(x) == 2 and x == y
+        def d_accord():                          # les deux versions sont gardées, et visibles sur les deux services
+            vues = []
+            for s in (self.a, self.b):
+                autre = [i for t, i in s.ids().items() if t.startswith("Conv un (autre version, écrite sur vscode-")]
+                if len(autre) != 1 or len(s.ids()) != 3: return False
+                vues.append((self.textes(s, self.un), self.textes(s, autre[0])))
+            return vues[0] == vues[1] and sorted(vues[0]) == [["premier message un", f"sans s3 {s.nom}"] for s in (self.a, self.b)]
         self.assertTrue(attendre(d_accord, 60), self.a.journal("conversations/journal.log") + self.b.journal("conversations/journal.log"))
-        copies = [f for s in (self.a, self.b) for f in os.listdir(f"{s.disque}/home/work/opencode/conversations/conflits")]
-        self.assertEqual(len(copies), 1)         # la version écartée est conservée
+
+    def reserver(self, service, sid): return service("oc-conversations", "reserver", sid, "--pid", "1").returncode
+    def liberer(self, service, sid): service("oc-conversations", "liberer", sid, "--pid", "1")
+    def journaux(self): return "".join(s.nom + "\n" + s.journal("conversations/journal.log") for s in (self.a, self.b))
+
+    def test_F10_conversation_creee_a_l_ecran(self):
+        # OpenCode affiche une nouvelle conversation avant de l'enregistrer : elle doit être réservée quand même
+        self.assertEqual(self.reserver(self.a, "ses_pasencoredanslabase"), 5)
+        time.sleep(6); self.assertEqual(self.reserver(self.b, "ses_pasencoredanslabase"), 1)
+        self.liberer(self.a, "ses_pasencoredanslabase"); self.assertEqual(self.reserver(self.b, "ses_pasencoredanslabase"), 5)
+        self.liberer(self.b, "ses_pasencoredanslabase")
+        t = Terminal(self.a, f"cd {GARDE} && opencode"); self.addCleanup(t.fermer)
+        self.assertTrue(t.voir("m faux"), t.ecran()); time.sleep(1); t.taper("bonjour depuis l'écran")
+        nouvelle = attendre(lambda: next((i for i in self.b.ids().values() if i not in (self.un, self.deux)), None), 40)
+        self.assertTrue(nouvelle, self.journaux())
+        self.assertEqual(self.reserver(self.b, nouvelle), 1)
+        t.taper("/new")                          # on la quitte sans fermer OpenCode : elle redevient libre
+        self.assertTrue(attendre(lambda: self.reserver(self.b, nouvelle) == 0), t.ecran() + self.journaux())
+        self.liberer(self.b, nouvelle)
+
+    def test_F11_sous_conversations(self):
+        r = self.a("opencode", "api", "session.create", "--data", json.dumps({"parentID": self.un, "title": "Fille"}))
+        fille = json.loads(r.stdout)["data"]["id"]
+        self.assertIn("factice", self.a.discuter("question à la fille", "--session", fille).stdout)
+        self.assertTrue(attendre(lambda: self.textes(self.b, fille) == ["question à la fille"], 40), self.journaux())
+        self.assertEqual(self.b.lire("select parent_id from session_v2 where id = ?", fille), [(self.un,)]); self.libres()
+        self.assertEqual(self.reserver(self.a, self.un), 0)      # réserver la conversation réserve aussi ses sous-conversations
+        self.assertNotIn("factice", self.b.discuter("interdit", "--session", fille).stdout)
+        self.liberer(self.a, self.un); self.libres()
+        self.assertIn("factice", self.b.discuter("suite de la fille", "--session", fille).stdout)
+        self.assertTrue(attendre(lambda: self.textes(self.a, fille) == ["question à la fille", "suite de la fille"], 40), self.journaux())
+        self.assertEqual(self.textes(self.a, self.un), ["premier message un"])
+
+    def test_F12_supprimee_ici_mais_modifiee_ailleurs(self):
+        t = self.ouvrir(self.a, self.un); self.assertTrue(self.reservee_par(self.un, self.a), t.ecran())
+        self.b("opencode", "session", "delete", self.un); time.sleep(6)
+        self.assertIn("Conv un", self.a.ids())   # ouverte sur a : elle n'y est pas supprimée
+        t.taper("suite sur a"); self.assertTrue(attendre(lambda: len(self.textes(self.a, self.un)) == 2), t.ecran())
+        time.sleep(3); t.fermer()
+        self.assertTrue(attendre(lambda: "Conv un" in self.b.ids() and self.textes(self.b, self.un)[-1:] == ["suite sur a"], 40), self.journaux())
+        self.assertIn("Conv un", self.a.ids())
+
+    def test_F13_suppression_puis_restauration(self):
+        sauver = lambda: self.a("bash", f"{OC}/opencode-backup.sh").stdout
+        self.assertIn("envoyee", sauver())       # sauvegarde complète qui contient encore la conversation
+        self.b("opencode", "session", "delete", self.un)
+        self.assertTrue(attendre(lambda: "Conv un" not in self.a.ids(), 40), self.journaux())
+        c = Service(self.script, "vscode-c"); self.addCleanup(c.eteindre)
+        self.assertTrue(attendre(lambda: list(c.ids()) == ["Conv deux"], 40), c.journal("conversations/journal.log"))
+        time.sleep(5)                            # elle ne revient pas à cause de la vieille sauvegarde
+        for s in (self.a, self.b, c): self.assertEqual(list(s.ids()), ["Conv deux"], s.journal("conversations/journal.log"))
+        # supprimée par erreur : l'avant-dernière sauvegarde la fait revenir partout
+        self.assertIn("envoyee", sauver()); c("opencode", "service", "stop")
+        r = c("bash", f"{OC}/opencode-backup.sh", "--restaurer-precedente"); self.assertIn("conversations restaurees", r.stdout, r.stderr)
+        for s in (self.a, self.b, c):
+            self.assertTrue(attendre(lambda: sorted(s.ids()) == ["Conv deux", "Conv un"], 40), s.journal("conversations/journal.log"))
+
+    def test_F14_pannes_pendant_un_echange(self):
+        # clés S3 refusées : on peut travailler, avec une explication
+        r = self.a("env", "AWS_SECRET_ACCESS_KEY=perimee", "oc-conversations", "reserver", self.un, "--pid", "1")
+        self.assertEqual(r.returncode, 4); self.assertIn("7 jours", r.stdout); self.liberer(self.a, self.un); self.libres()
+        # version impossible à lire par OpenCode : chaque service garde la sienne, entière
+        cle, ici = f"s3://essai/opencode/conversations/{self.un}.json.gz", f"{BANC}/paquet"
+        self.assertEqual(self.s3.aws("s3", "cp", cle, ici).returncode, 0)
+        paquet = json.loads(gzip.decompress(open(ici, "rb").read()))
+        paquet["contenu"][self.un][2].append("msg_inconnu"); paquet["exports"][0]["messages"] = [{"id": "illisible"}]
+        with open(ici, "wb") as f: f.write(gzip.compress(json.dumps(paquet).encode()))
+        self.assertEqual(self.s3.aws("s3", "cp", ici, cle).returncode, 0)
+        for s in (self.a, self.b):
+            self.assertTrue(attendre(lambda: "echec, nouvel essai dans 60 s" in s.journal("conversations/journal.log")), self.journaux())
+            self.assertTrue(attendre(lambda: "Conv un" in s.ids() and self.textes(s, self.un) == ["premier message un"]), self.journaux())
+        self.assertEqual(self.reserver(self.a, self.un), 4); self.liberer(self.a, self.un)
+        # mise à jour d'OpenCode qui réorganise la base : rien ne doit être considéré comme supprimé
+        db = sqlite3.connect(self.b.base); db.execute("alter table session_v2 rename to session_v3"); db.commit(); db.close()
+        time.sleep(8)
+        self.assertEqual(len(self.s3.fichiers("conversations")), 2); self.assertEqual(self.s3.fichiers("supprimees"), [])
+        self.assertEqual(self.reserver(self.b, self.deux), 4)
+
+    def test_F15_reservation_perdue_pendant_l_affichage(self):
+        t = self.ouvrir(self.b, self.un); self.assertTrue(self.reservee_par(self.un, self.b), t.ecran()); time.sleep(2)
+        # b ne donne plus signe de vie : sa réservation expire, et a peut modifier la conversation
+        self.b("pkill", "-STOP", "-f", "oc-conversations --boucle")
+        self.assertTrue(attendre(lambda: self.reserver(self.a, self.un) == 0, EXPIRATION + 15)); self.liberer(self.a, self.un)
+        self.assertIn("factice", self.a.discuter("ajout sur a", "--session", self.un).stdout); self.libres()
+        self.b("pkill", "-CONT", "-f", "oc-conversations --boucle"); time.sleep(4)
+        t.taper("trop tard")                     # l'écran de b est périmé : message refusé, expliqué, et conversation mise à jour
+        self.assertTrue(t.voir("renvoie-le"), t.ecran()); self.assertTrue(t.voir("ajout sur a"), t.ecran())
+        self.assertEqual(self.textes(self.b, self.un), ["premier message un", "ajout sur a"]); time.sleep(4)
+        self.assertTrue(t.voir("trop tard"), "le texte refusé doit être encore là" + t.ecran()); t.tmux("send-keys", "Enter")
+        self.assertTrue(attendre(lambda: self.textes(self.b, self.un) == ["premier message un", "ajout sur a", "trop tard"]), t.ecran())
+        self.assertEqual(len(self.b.ids()), 2, "aucune copie « autre version » inutile")
+
+    def test_F16_ouvrir_sur_b_juste_apres_a(self):
+        # b reçoit la nouvelle version au moment même où on l'ouvre : OpenCode ne doit pas rester à l'accueil
+        for delai in (0, 0.4, 0.8):
+            envois = lambda: self.a.journal("conversations/journal.log").count("envoyee")
+            avant = envois(); self.a.discuter(f"ajout {delai}", "--session", self.un)
+            self.assertTrue(attendre(lambda: envois() > avant)); time.sleep(delai)
+            t = self.ouvrir(self.b, self.un)
+            self.assertTrue(t.voir(f"ajout {delai}"), t.ecran()); time.sleep(5); self.assertIn(f"ajout {delai}", t.ecran())
+            t.fermer(); self.libres()
 
 
 class MemeProgramme(unittest.TestCase):

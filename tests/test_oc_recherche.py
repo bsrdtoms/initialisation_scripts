@@ -17,7 +17,7 @@ temps, comme sur SSP Cloud. Seuls sont remplacés : le modèle de langage (un pe
 serveur qui répond toujours la même chose) et l'installation du bureau graphique,
 qui n'est pas lancée.
 """
-import gzip, http.server, json, os, re, shutil, sqlite3, subprocess, sys, threading, time, unittest
+import fcntl, gzip, http.server, json, os, re, shutil, sqlite3, subprocess, sys, threading, time, unittest
 
 DEPOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS = os.environ.get("SCRIPTS", "claude_desktop_opencode.sh opencode_chrome.sh").split()
@@ -126,9 +126,13 @@ class Service:
     def base(self): return f"{self.disque}/home/work/opencode/data/opencode.db"
 
     def lire(self, requete, *parametres):
-        db = sqlite3.connect(f"file:{self.base}?mode=ro", uri=True, timeout=10)
-        try: return db.execute(requete, parametres).fetchall()
-        finally: db.close()
+        # comme oc-recherche : attend la fin d'une mise à jour, pendant laquelle la conversation manque dans la base
+        verrou = f"{self.disque}/home/work/opencode/conversations/.remplacement"
+        with open(verrou if os.path.exists(verrou) else os.devnull) as f:
+            if f.name == verrou: fcntl.flock(f, fcntl.LOCK_SH)
+            db = sqlite3.connect(f"file:{self.base}?mode=ro", uri=True, timeout=10)
+            try: return db.execute(requete, parametres).fetchall()
+            finally: db.close()
 
     def ids(self):
         try: return {t: i for i, t in self.lire("select id, title from session_v2")}
@@ -515,7 +519,7 @@ class DeuxServices:
         with open(ici, "wb") as f: f.write(gzip.compress(json.dumps(paquet).encode()))
         self.assertEqual(self.s3.aws("s3", "cp", ici, cle).returncode, 0)
         for s in (self.a, self.b):
-            self.assertTrue(attendre(lambda: "echec, nouvel essai dans 60 s" in s.journal("conversations/journal.log")), self.journaux())
+            self.assertTrue(attendre(lambda: "echec, nouvel essai dans 60 s" in s.journal("conversations/journal.log"), 60), self.journaux())
             self.assertTrue(attendre(lambda: "Conv un" in s.ids() and self.textes(s, self.un) == ["premier message un"]), self.journaux())
         self.assertEqual(self.reserver(self.a, self.un), 4); self.liberer(self.a, self.un)
         # mise à jour d'OpenCode qui réorganise la base : rien ne doit être considéré comme supprimé
